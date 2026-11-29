@@ -1803,8 +1803,20 @@ def _vat_recon_analysis(period, batches):
 
 
 
+def normalise_efd_code(value):
+    """Return the canonical EFD verification key without AIMS time suffix."""
+    if value is None:
+        return ""
+    code = str(value).strip().upper()
+    if not code:
+        return ""
+    # AIMS appends _HHMMSS; retain the original value in the row unchanged.
+    return re.sub(r"\s+", "", code.split("_", 1)[0].strip())
+
+
 def _efd_code(value):
-    return re.sub(r"\s+", "", str(value or "").strip()).upper()
+    # Backwards-compatible alias used by exports and older reconciliation code.
+    return normalise_efd_code(value)
 
 
 
@@ -1989,6 +2001,34 @@ def _parse_efd_upload(content, filename, source):
             stream.close()
 
 
+def _efd_paginated_rows(record_ids, category):
+    """Database-side pagination for a pre-classified category of EFD row IDs."""
+    try:
+        page = max(1, int(request.args.get(f"{category}_page", "1")))
+    except (TypeError, ValueError):
+        page = 1
+    try:
+        per_page = int(request.args.get("per_page", "10"))
+    except (TypeError, ValueError):
+        per_page = 10
+    if per_page not in (10, 25, 50):
+        per_page = 10
+    query = EFDReconRow.query.filter(EFDReconRow.id.in_(record_ids or [-1]))
+    term = request.args.get(f"{category}_q", "").strip()
+    if term:
+        like = f"%{term}%"
+        query = query.filter(or_(
+            EFDReconRow.verification_code.ilike(like),
+            EFDReconRow.policy_number.ilike(like),
+            EFDReconRow.customer_name.ilike(like),
+            EFDReconRow.transaction_type.ilike(like),
+            EFDReconRow.transaction_date.ilike(like),
+        ))
+    return query.order_by(EFDReconRow.id.asc()).paginate(
+        page=page, per_page=per_page, error_out=False
+    )
+
+
 @app.route("/efd-compliance", methods=["GET"])
 def efd_compliance_home():
     if not _tax_required():
@@ -2009,7 +2049,9 @@ def efd_compliance_home():
     for row in tra_rows:
         if row.verification_code:
             tra_codes.setdefault(_efd_code(row.verification_code), []).append(row)
-    matched = sorted(set(aims_codes) & set(tra_codes))
+    # A normalised key is a valid match only when unique in BOTH source files.
+    matched = sorted(code for code in (set(aims_codes) & set(tra_codes))
+                     if len(aims_codes[code]) == 1 and len(tra_codes[code]) == 1)
     amount_discrepancies = []
     for code in matched:
         for aims_row in aims_codes[code]:
@@ -2023,8 +2065,10 @@ def efd_compliance_home():
     ] + [
         ("TRA", r) for r in tra_rows if _efd_period_mismatch(r, period)
     ]
-    missing_tra = [r for code, rows in aims_codes.items() if code not in tra_codes for r in rows]
-    missing_aims = [r for code, rows in tra_codes.items() if code not in aims_codes for r in rows]
+    missing_tra = [rows[0] for code, rows in aims_codes.items()
+                   if len(rows) == 1 and code not in tra_codes]
+    missing_aims = [rows[0] for code, rows in tra_codes.items()
+                    if len(rows) == 1 and code not in aims_codes]
     duplicate_aims = [(code, rows) for code, rows in aims_codes.items() if len(rows) > 1]
     duplicate_tra = [(code, rows) for code, rows in tra_codes.items() if len(rows) > 1]
     cancelled = [r for r in aims_rows if (r.policy_status or "").upper() == "CANCELLED" or "CANCELLATION" in (r.transaction_type or "").upper()]
@@ -2039,7 +2083,29 @@ def efd_compliance_home():
         monthly_status = "Exceptions Identified"
     else:
         monthly_status = "Reconciled"
-    return render_template("efd_compliance.html", periods=sorted(set(periods), reverse=True),
+    # Independent page state for each detail category. Counts remain full-period totals.
+    category_rows = {
+        "matched": [aims_codes[c][0] for c in matched],
+        "missing_tra": [r for rows in missing_tra for r in rows],
+        "missing_aims": [r for rows in missing_aims for r in rows],
+        "duplicate_aims": [r for _, rows in duplicate_aims for r in rows],
+        "duplicate_tra": [r for _, rows in duplicate_tra for r in rows],
+        "no_code": no_code,
+        "cancelled": cancelled,
+        "bankassurance": bankassurance_no_code,
+    }
+    pages = {key: _efd_paginated_rows([r.id for r in rows], key)
+             for key, rows in category_rows.items()}
+    search_term = request.args.get("search", "").strip()
+    if search_term:
+        # Apply a full-data search consistently to each category before its page.
+        for key, rows in category_rows.items():
+            filtered = [r for r in rows if any(search_term.lower() in str(v or "").lower()
+                        for v in (r.verification_code, r.policy_number, r.customer_name,
+                                  r.transaction_type, r.transaction_date))]
+            pages[key] = _efd_paginated_rows([r.id for r in filtered], key)
+    return render_template("efd_compliance.html", pages=pages, per_page=request.args.get("per_page", "10"),
+        periods=sorted(set(periods), reverse=True),
         period=period, batches=batches, batch_history=batch_history, monthly_status=monthly_status, bankassurance_no_code=bankassurance_no_code,
         aims_count=len(aims_rows), tra_count=len(tra_rows),
         matched_count=len(matched), missing_tra=missing_tra, missing_aims=missing_aims,
@@ -2188,17 +2254,20 @@ def efd_compliance_export():
     summary.append(["EFD Compliance Reconciliation", period])
     summary.append(["AIMS records", len(aims_rows)])
     summary.append(["TRA records", len(tra_rows)])
-    summary.append(["Matched verification codes", len(set(aims_codes) & set(tra_codes))])
-    summary.append(["AIMS codes missing in TRA", sum(len(v) for k,v in aims_codes.items() if k not in tra_codes)])
-    summary.append(["TRA codes missing in AIMS", sum(len(v) for k,v in tra_codes.items() if k not in aims_codes)])
+    unique_matches = {c for c in set(aims_codes) & set(tra_codes)
+                      if len(aims_codes[c]) == 1 and len(tra_codes[c]) == 1}
+    summary.append(["Matched verification codes", len(unique_matches)])
+    summary.append(["AIMS codes missing in TRA", sum(1 for k,v in aims_codes.items() if len(v) == 1 and k not in tra_codes)])
+    summary.append(["TRA codes missing in AIMS", sum(1 for k,v in tra_codes.items() if len(v) == 1 and k not in aims_codes)])
+    summary.append(["Duplicate AIMS codes", sum(1 for v in aims_codes.values() if len(v) > 1)])
+    summary.append(["Duplicate TRA codes", sum(1 for v in tra_codes.values() if len(v) > 1)])
     summary.append(["AIMS records without code", sum(1 for r in aims_rows if not r.verification_code)])
     amount_discrepancies = []
-    for code in set(aims_codes) & set(tra_codes):
-        for ar in aims_codes[code]:
-            for tr in tra_codes[code]:
-                aa, ta = _efd_amount_decimal(ar.amount), _efd_amount_decimal(tr.amount)
-                if aa is not None and ta is not None and aa != ta:
-                    amount_discrepancies.append([code, ar.row_number, tr.row_number, str(aa), str(ta)])
+    for code in unique_matches:
+        ar, tr = aims_codes[code][0], tra_codes[code][0]
+        aa, ta = _efd_amount_decimal(ar.amount), _efd_amount_decimal(tr.amount)
+        if aa is not None and ta is not None and aa != ta:
+            amount_discrepancies.append([code, ar.row_number, tr.row_number, str(aa), str(ta)])
     period_discrepancies = [
         [source, r.row_number, r.verification_code, r.transaction_date]
         for source, rows in (("AIMS", aims_rows), ("TRA", tra_rows))
