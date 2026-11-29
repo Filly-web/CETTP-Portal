@@ -96,6 +96,37 @@ class EFDComplianceTests(unittest.TestCase):
             self.assertEqual(DigitalTaxInvoice.query.filter_by(request_id=request_id).count(), 0)
 
 
+
+    def test_compliance_route_handles_flat_missing_rows_and_grouped_duplicates(self):
+        with app.app_context():
+            aims = EFDReconBatch(
+                period="2026-11", source="AIMS", filename="aims.xlsx",
+                file_sha256="a" * 64, row_count=4, imported_by="test", is_current=True
+            )
+            tra = EFDReconBatch(
+                period="2026-11", source="TRA", filename="tra.xlsx",
+                file_sha256="b" * 64, row_count=3, imported_by="test", is_current=True
+            )
+            db.session.add_all([aims, tra])
+            db.session.flush()
+            db.session.add_all([
+                EFDReconRow(batch_id=aims.id, row_number=2, verification_code="MATCH_120000"),
+                EFDReconRow(batch_id=aims.id, row_number=3, verification_code="AIMS-ONLY"),
+                EFDReconRow(batch_id=aims.id, row_number=4, verification_code="DUP-A"),
+                EFDReconRow(batch_id=aims.id, row_number=5, verification_code="DUP-A"),
+                EFDReconRow(batch_id=tra.id, row_number=2, verification_code="MATCH"),
+                EFDReconRow(batch_id=tra.id, row_number=3, verification_code="TRA-ONLY"),
+                EFDReconRow(batch_id=tra.id, row_number=4, verification_code="TRA-DUP"),
+            ])
+            db.session.commit()
+        with self.client.session_transaction() as sess:
+            sess["role"] = "tax"
+        response = self.client.get("/efd-compliance?period=2026-11")
+        self.assertEqual(response.status_code, 200)
+        self.assertIn(b"AIMS-ONLY", response.data)
+        self.assertIn(b"TRA-ONLY", response.data)
+        self.assertIn(b"DUP-A", response.data)
+
     def test_two_thousand_row_tra_upload_is_saved_atomically(self):
         wb = Workbook()
         ws = wb.active
