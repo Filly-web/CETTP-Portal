@@ -1,149 +1,208 @@
-# Britam CETTP V3.8.3 – Tax & Compliance Portal
+# VISIONARIES SMART KIKOBA V3.2
 
-Integrated internal portal for cancellation and endorsement tracking plus VAT and WHT reconciliation workflows.
+Flask-based group savings and loan management portal. Currency: TZS. Production database: PostgreSQL on Render; local development defaults to SQLite.
 
-## Features
-- Initiator workflow for new cancellation/endorsement cases.
-- Tax Compliance workspace protected by a configurable access code (default development code: `4823`).
-- Tracking of original invoices, adjustment/VAT amounts, credit notes, replacement invoices, adjustment references, TRA status and acknowledgement.
-- Workflow statuses, search/filter, case detail and audit history.
-- Dashboard metrics and Chart.js visualizations.
-- VAT reconciliation workspace with period-based imports, source matching, exception reporting and batch controls.
-- Monthly EFD Compliance Check comparing AIMS `TaxEfdCode` values with TRA `RCTVNUM` receipt codes, with month-specific batches, exception reporting, Excel export, role-authorized deletion and bounded bulk insertion for large reports.
-- Administrator and Tax Compliance permanent deletion of uploaded EFD reports and online EFD invoice requests, including already processed invoices; CETTP Admin remains the only role permitted to replace a monthly AIMS/TRA batch.
-- Generic reconciliation columns support VAT streams (e.g. General/Medical premiums, facultative inwards, commission receivable, fronted business, salvage and fees) and WHT streams (e.g. agents commissions and other payees) using the Source and Category fields.
-- SQLite by default for development; PostgreSQL via `DATABASE_URL` in production.
-- Flask-WTF CSRF protection, SQLAlchemy ORM and Flask-Migrate support.
+## V1.7 changes
+- Repayment History is optional; the Loan Register cumulative principal/interest paid figures can be imported without transaction-level receipt detail.
+- Repayment History totals or principal/interest split differences are recorded as Administrator review findings, not immediate upload errors. The full workbook is held until approval.
+- If history is absent or does not reconcile, the approved import posts only the cumulative Loan Register principal and interest totals once at 30 October 2026; it does not also post the non-reconciling detailed rows. This prevents duplicate cash/repayment recognition. Such summary postings are historical/unmatched for transaction-date M-Koba reconciliation.
+- If Repayment History reconciles exactly, its dated payments and M-Koba references are posted individually.
+- TZS input parsing accepts comma-separated amounts, optional TZS prefixes, blanks and a dash for zero. Invalid numeric cells produce a Decimal conversion error that is caught by the import's row-level exception handling (financial columns are validated before posting).
 
-## Local run
-```bash
-python -m venv .venv
-# Windows: .venv\Scripts\activate
-# macOS/Linux: source .venv/bin/activate
-pip install -r requirements.txt
-set FLASK_APP=app.py
-flask run
-```
-Open http://127.0.0.1:5000.
+## V1.6 changes
+- Administrator-set password/PIN field has no fixed 10-digit requirement; values remain securely hashed.
+
+## V1.5 changes
+- Partial instalment payments are accepted. The amount paid is allocated to interest and principal, then applied across the earliest scheduled instalments; the unpaid portion remains outstanding and its deadline continues to be tracked.
+- Instalment-count inconsistencies, partial instalments, repayments that appear to cover a different number of instalments, and loans marked Closed with a remaining balance are recorded as review findings rather than automatically rejecting the whole workbook.
+- If findings exist, the complete loan import is held and **no loans or transactions are posted**. The Administrator reviews the findings under **Administration → Loan Import Reviews** and approves or leaves them pending.
+- After approval, the exact same Excel workbook must be uploaded again to post the batch. The workbook is fingerprinted; editing it after approval requires a fresh review. Structural/data-integrity failures (unknown members, duplicate loan numbers, negative/over-limit amounts, invalid dates and inconsistent repayment splits) remain hard errors and cannot be approved around.
+- Each import remains atomic. The approval queue is stored in a new database table created by the existing `init-db` startup command; existing member and financial records are not deleted.
+
+## V1.5 changes
+- The historical loan import accepts **all loans** as at 30 October 2026, including fully paid/closed loans and active loans.
+- Captures principal repaid and interest collected separately. The optional `Repayment History` sheet captures each actual receipt date, M-Koba transaction/receipt ID and total amount. Interest/principal components can be entered or left blank for automatic interest-first allocation. These dated receipts feed the M-Koba cash-flow reconciliation on their actual dates. If detailed history is unavailable for a loan, the importer posts its cumulative split at 30 October 2026 and retains the optional M-Koba reference.
+- Fully repaid loans are retained with Closed status; interest collected is posted to the LOAN_INTEREST category and principal recovery to LOAN_PRINCIPAL.
+- Fixes duplicate transaction references when a repayment spans multiple instalments. Each generated transaction now has a unique instalment-specific reference.
+- Validates the complete workbook before posting and commits the import atomically; duplicate loan numbers/references and inconsistent amounts reject the whole upload.
+- The importer remains backward-compatible with the previous V1.3 Outstanding Loans template headers.
+
+## V1.3 changes
+- Opening member balances can be uploaded as at **31 October 2026**.
+- Existing outstanding loans can be uploaded separately as at **30 October 2026**, one loan per Excel row.
+- Loan upload captures original loan date, original principal, flat interest rate, optional actual total interest charged, total instalments, fully paid instalments, cumulative amount paid to 30 October, and first due date.
+- The application builds the remaining monthly instalment schedule, allocates historic paid amounts to the earliest instalments (interest first), and records the historic loan disbursement and payment movements.
+- Loan pages show remaining instalments, overdue instalments, next due date and paid/overdue/future status for every instalment. Loan receipts continue to show the full schedule and current outstanding balances.
+- New historical contributions, loans and repayments after the 31 October opening date are uploaded through the historical workbook (from 1 November 2026 onward).
+- Added an Administrator-only **Clear group data** screen. It requires typing `CLEAR ALL GROUP DATA` and ticking a confirmation checkbox. It clears members, contributions, loans, loan instalments, opening batches, cash movements, M-Koba reconciliations and contribution periods. It retains administrator accounts and group settings; non-administrator accounts are deactivated and unlinked. It is not run automatically on deployment.
+- Audit Trail functionality remains removed.
+
+## Important accounting treatment
+1. Upload the member contribution opening position dated **31 October 2026**.
+2. Upload each outstanding loan with the loan register dated **30 October 2026**.
+3. Do **not** enter aggregate loan principal or loan interest in the member opening-balance worksheet. The separate loan register creates each loan and its remaining balance. This prevents double counting. Keep the `Loan Principal` and `Loan Interest` columns at zero in the opening-balance sheet.
+4. Enter each loan's total amount received up to 30 October 2026. Split it between `Interest Collected` and `Principal Repaid`; their sum must equal `Total Amount Paid`. The optional `Total Interest Charged` overrides the flat-rate calculation where the actual agreed interest differs. `Instalments Paid` is the count of fully settled instalments; fully settled loans must be marked `Closed` even if they were settled before the final scheduled date.
+5. For transaction-date M-Koba reconciliation, optionally fill the `Repayment History` sheet with each actual receipt date, M-Koba transaction ID and amount. When the detailed rows reconcile to the Loan Register total and split, they are posted individually. If the sheet is absent or does not reconcile, the system creates an Administrator finding. After approval, it posts only the Loan Register cumulative interest and principal totals once on 30 October 2026; the detailed rows are not also posted. Summary-only loans are not matched by individual payment date and should be reconciled to M-Koba separately.
+6. After the opening position is approved, upload contributions, new loans and repayments dated 1 November 2026 onward using the Historical Transactions workbook. Use unique transaction references and the same loan number on loan and repayment rows.
+
+## Local setup
+1. Python 3.12 or later recommended.
+2. `python -m venv .venv` and activate it.
+3. `pip install -r requirements.txt`
+4. Set `SECRET_KEY`, `DATABASE_URL` (optional locally).
+5. Set `BOOTSTRAP_ADMIN_USERNAME` and `BOOTSTRAP_ADMIN_PASSWORD` for first-time database setup.
+6. `flask --app wsgi.py init-db`
+7. `flask --app wsgi.py run`
 
 ## Render deployment
-1. Push this folder to a Git repository.
-2. Create a Render Blueprint from `render.yaml`.
-3. Set `TAX_ACCESS_CODE` in Render environment variables. For production, use a strong secret code rather than the development default.
-4. Confirm the managed PostgreSQL database is attached and `DATABASE_URL` is set.
-5. Deploy and test `/health`, initiation, tax access, updates and history.
+- Keep the existing Render service, PostgreSQL database and `DATABASE_URL`. Do not delete or recreate the production database.
+- Build command: `pip install -r requirements.txt`
+- Start command: `flask --app wsgi.py init-db && gunicorn wsgi:app`
+- `init-db` creates missing tables and creates an administrator only if the configured username does not already exist. It does not clear or reset existing records.
 
-## Important production controls
-- The requested no-username/password design is implemented as role selection plus a tax access code. This is a lightweight access gate, not user authentication. Anyone who knows the code can enter Tax Compliance and actions are not attributable to verified individuals.
-- Do not use the default code `4823` in production. Set `TAX_ACCESS_CODE` through Render environment variables.
-- Set a strong random `SECRET_KEY`; keep it private.
-- For stronger auditability, add individual SSO/user accounts, role-based authorization, rate limiting, security monitoring, and a documented retention policy before handling sensitive customer/policy information.
-- Database migrations: `flask db init` (once), `flask db migrate -m "initial schema"`, `flask db upgrade`. The application currently calls `db.create_all()` on startup for simple first-run development; for controlled production schema evolution, remove that startup call after initializing migrations and use release/deploy migration commands.
+## Clearing the old portal data
+The ZIP does not automatically wipe the live database. After deploying and signing in as Administrator, open **Administration → Clear group data**, review the list of records to be deleted, type the exact phrase `CLEAR ALL GROUP DATA`, tick the checkbox and submit. Take a PostgreSQL backup first. The reset is permanent. It retains administrator login(s) and group settings; all non-administrator accounts are deactivated.
 
+## Validation status
+Python syntax compilation, source-contract checks and ZIP integrity are checked during packaging. A live Flask/PostgreSQL test cannot be claimed unless run against a configured test database. Test this release against a separate test database before clearing or loading live group records.
 
-## Corporate visual redesign (V3.6.0)
-The portal now uses a corporate navy-and-blue visual identity across the workspace selector, role access screens, shared application shell, navigation, dashboards and internal page components. Forms, tables, cards, alerts, buttons, modals and responsive layouts use a consistent design system. The standalone EFD Invoice Portal palette has also been aligned. Existing authentication behavior, workflows, route permissions, database models and production configuration are retained. See `CHANGELOG_V3_6_0_CORPORATE_VISUAL_REDESIGN.md` for release scope and validation boundaries.
+### Administrator-set passwords / PINs (V1.6)
 
-## Reconciliation upload template
-Download the VAT or WHT CSV template from the reconciliation screen. Required columns are `period`, `source`, `book_amount`, and `tra_amount`. Optional columns are `reference`, `counterparty`, `category`, and `notes`. XLSX uploads read the first worksheet and first row as column headers. Amounts are interpreted as TZS and row variance is Books minus TRA. Uploads append data; check for duplicates before importing.
-
-## Security and tax review
-This module provides reconciliation calculations and exception visibility, not automatic confirmation of TRA records or a substitute for tax review. Restrict access, protect the access code and secret key, back up the database, and verify source data before making filings.
+The Users & Roles screen no longer imposes a 10-character/digit minimum on the initial password/PIN field. The administrator can set a non-empty password/PIN of the required length; the value is stored as a Werkzeug password hash, not in plain text. Users enter the same value on the login screen. Choose a strong, non-obvious PIN/password and do not reuse personal banking PINs.
 
 
-## Premium Register Cancellation & Endorsement Tracker (added to the V1.1 base)
-
-Tax Compliance users can open **Register Cancellations** from the sidebar and upload an AIMS Premium Register in standard, unprotected `.xlsx` or `.csv` format. The importer searches for the `POLICY NO` and `GROSS PREMIUM` headings, then groups positive and negative signed premiums by policy number. Negative rows are classified as: exact positive amount match, different positive amount on the same policy (review as a potential endorsement), or pure cancellation where no positive row exists for that policy.
-
-Each detected negative transaction is retained in the tracker. Tax Compliance should record the reason, TRA status and TRA reference. The **Auto-fill matched figures / Import to CETTP** action creates linked records in the existing case workflow; selected rows are imported when checkboxes are selected, otherwise all unimported rows are imported. The Excel export includes the cancellation reason, classification, TRA status/reference and CETTP case reference.
-
-**Important:** pairing is a suggested control based on policy number and premium amount; verify it against source documents before submitting a cancellation or endorsement to TRA. The uploaded Premium Register previously provided could not be opened by standard XLSX tools (it may be encrypted or not a standard XLSX). Save an accessible unprotected workbook or CSV export for importing. This enhancement does not change the V1.1 database configuration or add PostgreSQL persistence changes.
-
-
-## Monthly Premium Register tracking (V1.1 enhancement)
-
-In Tax Compliance, open **Premium Register Cancellations & Endorsements**. Select the reconciliation month and upload that month's AIMS Premium Register. Every upload is retained as a separate batch with a monthly history. Filter the register by month, export that month to Excel, or export all tracked months. The Excel report includes reporting month, matching classification, cancellation/endorsement reason, TRA status/reference and CETTP case reference. Re-uploading a month does not overwrite earlier batches.
-
-See `CHANGELOG_V1_1_MONTHLY_REGISTER.md` for the enhancement notes. This release is based on the V1.1 enhancement package and does not intentionally add the V1.2 persistence changes.
-
-### Duplicate prevention for cancellations and endorsements
-The cancellation/endorsement workflow checks for repeated actions across initiator-created cases and Premium Register imports. It normalizes policy numbers and compares action type, date, document/invoice number and absolute adjustment amount. Exact duplicates are blocked or skipped with an alert. Where the policy already has related activity but the date/document/amount differs, the system raises a review warning rather than blocking it, because a policy may legitimately have more than one endorsement.
-
-### Case and monthly tracking administration
-- Tax Compliance can delete an individual case from the Case Register; linked Premium Register tracker rows are deleted with it. Deletion is permanent and requires confirmation.
-- Tax Compliance can delete an individual Premium Register tracking row or delete a selected monthly upload batch from the monthly upload history.
-- Deleting a batch removes its tracker rows and the CETTP cases that were created by that register import. Cases originally raised by an Initiator are preserved; their tracker links are removed with the batch.
-- The Case Register provides an Excel export. Current search, workflow status, and request type filters are applied to the export.
-- Destructive actions use POST requests protected by Flask-WTF CSRF.
+## V1.8 — M-Koba expected cash balance
+- M-Koba is treated as the group's current wallet (same cash account as M-Pesa for this release). The dashboard displays one **Expected M-Koba Balance** for all user roles.
+- The expected balance is calculated as: opening M-Koba wallet balance + posted cash inflows − posted cash outflows.
+- Cash inflows include share contributions, social contributions, penalties collected, loan principal repayments and loan interest received. Cash outflows include loan disbursements and posted cash movements marked OUT (expenses, withdrawals and other payments). Other cash receipts are entered as CashMovement marked IN.
+- The 31 October 2026 opening-balance upload now includes an opening M-Koba wallet balance field. Enter the actual wallet balance at that date; it is the starting cash balance for subsequent movements. The latest approved opening wallet snapshot on or before a report date is used as the base, and only movements dated after that snapshot are added, preventing pre-opening history from being counted twice.
+- The dashboard does not calculate a separate net-asset/group-funds balance and does not subtract outstanding loans from wallet cash. Outstanding loans remain tracked separately in the loan module.
+- M-Koba reconciliation compares the expected wallet cash balance with the actual M-Koba statement balance. Differences remain visible and are not auto-adjusted.
 
 
-## Centralized Yahoo SMTP email service (V3.3.0)
+## V1.9 — Unified M-Koba cashbook and cash-flow control
+- M-Koba is treated as the single group cash wallet (the same cash account as M-Pesa for now). The dashboard and reconciliation use one expected cash balance, not a net-assets calculation.
+- Cash IN is generated automatically from SHARE, SOCIAL, PENALTY, loan principal repayments and loan interest receipts. Cash OUT is generated automatically from loan disbursements.
+- Other expenses, withdrawals, other receipts and other payments are entered through the manual M-Koba cash movement screen. The screen explicitly warns users not to re-enter contribution or loan movements, preventing double counting. Category and direction are validated together.
+- The M-Koba cash ledger combines system-generated contribution/loan transactions with manual cash movements in one date-ordered view.
+- Reversed posted transactions are reflected in the opposite cash direction; the original reversed posting is not counted as active cash.
+- The expected balance is opening M-Koba cash + all cash IN − all cash OUT. The latest approved opening snapshot is the starting point; transactions dated on or before that snapshot are excluded from subsequent movements because they are already represented in the opening wallet balance.
+- Manual cash movements dated on or before the approved opening snapshot are rejected to prevent hidden or duplicated pre-opening cash activity. Include those amounts in the approved opening wallet balance instead.
+- The dashboard, M-Koba ledger and M-Koba reconciliation all use the same cash-flow calculation. Outstanding loan balances are not deducted from wallet cash.
 
-All outbound CETTP email is routed through one central delivery function. It is used for new cancellation/endorsement case notifications, Investment WHT maturity and certificate reminders, and the email configuration test. The **Email Settings & Logs** workspace shows the active non-secret SMTP settings, sends a test message, and displays the latest 100 delivery attempts in the central `portal_email_logs` table. Existing case-level and Investment WHT reminder logs are retained for their respective workflows.
+## V1.9 deployment note
+This release changes the calculation and presentation of the M-Koba cash ledger only. It does not require dropping or recreating existing database tables and does not clear group records. Existing approved opening snapshots and existing transaction/cash-movement rows remain in place. Because this release now includes reversed transactions in the opposite cash direction, review reversals and compare the expected wallet balance with the M-Koba statement after deployment.
 
-Configure these variables in the existing Render service environment:
-
-| Variable | Purpose |
-|---|---|
-| `SMTP_HOST` | Yahoo SMTP host; set to `smtp.mail.yahoo.com`. |
-| `SMTP_PORT` | `587` for STARTTLS (or `465` for implicit TLS). |
-| `SMTP_USERNAME` | `temporarytin2026@yahoo.com`. |
-| `SMTP_PASSWORD` | Yahoo-generated App Password. Store only as a Render secret; never commit it. |
-| `SMTP_FROM` | Approved sender address, normally `temporarytin2026@yahoo.com`. |
-| `SMTP_TIMEOUT` | Optional connection timeout in seconds; default 15, allowed range 5–60. |
-| `CETTP_TAX_COMPLIANCE_EMAIL` | Approved recipient(s), comma/semicolon separated. |
-| `CETTP_INVESTMENT_WHT_EMAIL` | Optional Investment WHT recipient override; falls back to `CETTP_TAX_COMPLIANCE_EMAIL`. |
-| `CETTP_EMAIL_TEST_TO` | Optional default test recipient. |
-| `CETTP_BASE_URL` | Public CETTP base URL used in case notification links. |
-
-Use STARTTLS on port 587. The application does not embed any Yahoo App Password. A connection timeout is recorded with its exception type and detail in the central email log; email failure does not roll back case submission or other CETTP work. Render Free networking may still prevent outbound SMTP connections; this package improves diagnostics but cannot override hosting-provider network restrictions.
-
-Open **Email Settings & Logs** from the Tax Compliance sidebar to test delivery and inspect outcomes. All existing database tables and production records are preserved; startup `db.create_all()` creates the new central email audit table if it is not already present and does not drop or reset tables.
+## V1.9 validation
+- Python compilation and AST parsing passed.
+- All Jinja templates parsed successfully.
+- 17 targeted source-contract tests passed (loan import, partial-payment approval, optional repayment history and M-Koba cash-flow contracts).
+- Full pytest collection was not possible because Flask is not installed in the packaging environment; the Flask runtime and live PostgreSQL/Render integration have not been tested here.
 
 
-## In-app Tax Compliance notifications (no email required)
+## V2.1 — M-Koba opening balance linked to opening contributions and historical loans
+- Removed the manually entered opening M-Koba wallet amount. The application now calculates the opening wallet position from the approved 31 October 2026 opening member balances and the historical loan register.
+- Opening cash starts with cumulative SHARE + SOCIAL contributions recorded in the approved opening balance batch.
+- Every imported historical loan disbursement dated on/before 31 October is treated as cash OUT. Historical principal repayments and interest collected dated on/before 31 October are treated as cash IN. This includes active, partly repaid and fully closed loans.
+- Formula: **Opening M-Koba cash = opening SHARE + SOCIAL + historical principal repayments + historical interest collected − historical loan disbursements.**
+- From 1 November 2026 onward, all new SHARE/SOCIAL/paid-penalty receipts, loan disbursements, principal/interest repayments and manual other receipts/payments flow into the same M-Koba cash ledger and dashboard balance.
+- The M-Koba ledger displays the opening contribution total and individual historical loan cash movements, then all subsequent movements. The dashboard, cash ledger and reconciliation use the same calculation.
+- Outstanding loan balances, unpaid penalties and loan instalment counts are not cash and are not directly added to or deducted from the wallet. The opening template's `Unpaid Penalty` column remains a receivable/obligation measure, not cash collected. Penalties actually collected are cash IN when recorded as `PENALTY` transactions.
+- Existing database tables are retained. The legacy `mpesa_opening` column is left in place for backward compatibility but is no longer used in the expected M-Koba calculation. No destructive migration or automatic data reset is required.
 
-New cancellation and endorsement requests now create an in-portal notification after the case is saved. Tax Compliance can view alerts from the bell icon or the **Notifications** sidebar link after logging in. Each alert shows the case reference, request type, policy, customer, initiator, and submission timestamp. The notification list distinguishes **Unread** from **Read** items; opening a notification records it as read for the current Tax Compliance actor, and **Mark all as read** is also available. The unread badge updates on page loads.
-
-These notifications work without configuring Microsoft 365 or any email address. Email delivery remains optional and separate. The notification and per-actor read receipt records are created in the same application database as the other CETTP records. For a deployed database, ensure the app's startup `db.create_all()` can create the two new tables (`in_app_notification` and `in_app_notification_read`); for stricter production change control, create them through the project's migration process before deploying.
-
-
-## Integrated EFD-to-Invoice Portal
-
-The home page now offers three entry options: Initiator Workspace, Tax Compliance Workspace, and EFD-to-Invoice Portal. The EFD utility is mounted under `/efd-invoice/` and does not replace CETTP case workflows. It processes Word `.docx` invoice templates, adds TRA verification details and a QR code, and records processing history in a separate SQLite database.
-
-Set `EFD_PORTAL_DATA_DIR` to a persistent writable directory if EFD processing history must survive redeployments. Without a persistent disk or external database, SQLite history stored on an ephemeral host filesystem can be lost. This EFD utility currently has no separate login, so restrict access using the organisation's approved access controls before exposing it outside the intended internal users.
-
-
-## Tax Compliance Calendar & Monitoring (V2.4)
-The portal now includes a Tax Compliance Calendar for manually maintained filing and payment obligations. Tax Compliance can create/edit obligations, assign owners, track due dates/statuses, attach evidence, view audit history, and export the register to CSV. Dates are deliberately not hard-coded: validate each deadline against current TRA requirements. Background email/push reminders and automatic recurring-period generation are not part of this release. The three new calendar tables are created by the existing `db.create_all()` startup call; back up the production database before deployment.
-
-## Tax Compliance Calendar V2.5
-See `CHANGELOG_V2_5_COMPLIANCE_CALENDAR_WORKSPACE_RECURRING_MANUAL.md` for the workspace integration, recurring deadline schedule and manual one-time deadline improvements.
-
-## V2.6 calendar display update
-
-The Tax Compliance Calendar now opens on the current month and shows only obligations due in that month. Use Previous month / Next month to review other periods. Dashboard counters are scoped to the selected month. Monthly VAT obligations are separated into TRA VAT Return and ZRA VAT Return, both configured for the 20th. Existing recurring generic VAT rows are re-labelled as TRA VAT during schedule generation to avoid duplication. No schema migration is required.
-
----
+## V2.1 validation notes
+Python syntax compilation, source-contract tests, workbook presence, template parsing where available, and ZIP integrity are checked. Full Flask/PostgreSQL/Render integration must still be tested against a separate test database before production use.
 
 
-## CETTP V3.0.0 – VAT Control Account
-
-The Tax Compliance Workspace now includes a VAT Control Account for ERP ledgers 330101 (Output VAT) and 330107 (VAT Recoverable). Upload one ERP `.xlsx` workbook containing both account worksheets. The module reads monthly report periods, opening balances and transaction details, suggests VAT classifications, records manual adjustments/imported-service VAT/import VAT/payments, captures TRA VAT return figures and exports the final account to Excel.
-
-See `README_V3_0_0_VAT_CONTROL_ACCOUNT.md` for user instructions and `CHANGELOG_V3_0_0_VAT_CONTROL_ACCOUNT.md` for controls, sign convention, data retention and deployment details.
-
-## Investment WHT Credits (V3.1.0)
-
-The Tax Compliance Workspace includes an Investment WHT Credits register for bank deposits and other investments. It supports individual registration, Excel batch upload, actual-days/365 expected interest calculations with a bank-confirmed override, 10% expected WHT, maturity-based outstanding WHT receivable, actual WHT reconciliation, TRA certificate attachments, and scheduled email reminders. See `README_INVESTMENT_WHT_CREDITS.md` and `CHANGELOG_V3_1_0_INVESTMENT_WHT_CREDITS.md` for user instructions and reminder deployment configuration.
+V2.1 dashboard linkage correction: dashboard SHARE, SOCIAL and loan balances now use the latest approved opening batch applicable to the report date and add only transactions posted after that snapshot. This prevents later approved batches from being summed together and prevents pre-opening transactions from being double-counted. November SHARE/SOCIAL receipts and loan principal/interest repayments feed dashboard balances and the M-Koba cashflow automatically.
 
 
-## V3.8.3 – EFD report deletion and large-upload reliability
-- Administrator and Tax Compliance can delete an existing AIMS/TRA monthly batch and its associated rows. If the current batch is deleted, the latest remaining historical version is restored as current.
-- CETTP Admin-only replacement permission is retained; Tax Compliance receives delete permission but not replace permission.
-- EFD uploads accept files up to 35 MB (within the app's 40 MB request cap) and insert rows in bounded 250-row chunks inside one transaction. A failed chunk rolls back the entire upload.
-- Online EFD invoice requests can be permanently deleted by Administrator and Tax Compliance from both the request detail and workplace list, including original/processed files, digital invoice data, request audit rows and related request email-log rows.
-- EFD Invoice Portal processing-history records can be deleted by Administrator and Tax Compliance. This removes the history entry only; the standalone portal does not persist the downloaded DOCX output.
-- No notification models, routes, templates, tables or notification behavior were intentionally changed.
-- See `CHANGELOG_V3_8_3_EFD_DELETE_AND_LARGE_UPLOAD_FIX.md` and `TEST_RESULTS_V3_8_3.md`.
+## V3.0 — 360° Cooperative Management update
+
+V3.1 retains the V2.1 financial models, opening balances, historical loan imports, transaction ledger, M-Koba calculations and manual leader loan entry. It adds:
+
+- A responsive sidebar workspace with simplified financial navigation.
+- Immediate posting for authorised contribution, loan, repayment and cash-movement entries; these do not wait for a separate posting approval. Loan applications remain a separate leader-decision workflow.
+- A member loan application page for existing registered members, with Airtel, Tigo, Halotel, Vodacom, TTCL and Other network choices. Application submission does not create a loan.
+- Leader review (Administrator, Chairman, Secretary or Treasurer). Approval creates the loan, repayment schedule and loan-disbursement transaction in Loan Tracking. Rejection requires a reason. Manual loan entry remains available.
+- Monthly/date-range and full-history contribution reports in Excel and PDF, with member summary and transaction detail in Excel.
+- Administrator user deletion. Financial records are retained; creator/reviewer references to a deleted account are set to null. The current account and last active administrator are protected.
+
+### Deployment note for existing V2.1 databases
+
+Back up the production database first. Deploy the V3.0 source to the existing Render service and keep its existing `DATABASE_URL`; do not delete or recreate the database. The new `loan_application` table must be created once using the existing CLI command:
+
+```bash
+flask --app wsgi:app init-db
+```
+
+The command uses `db.create_all()` to create missing tables and does not clear existing records. Do not run the separate operational-data reset function. Verify the database backup before deployment.
+
+### Transaction control
+
+Authorised operational entries are posted immediately (status `Posted`) and update the financial ledger. Reversals remain available to authorised roles and preserve the original record. Loan applications are not financial transactions until a leader approves them.
+
+### Verification limitation
+
+Python syntax compilation and template parsing should be completed before release. Full Flask integration tests require installing the packages in `requirements.txt`; this build environment had no network access to install Flask, so it could not run the live Flask application or database integration tests here.
+
+
+## V3.1 additions
+- Member financial reports now export a detailed financial position, posted transactions, loan position and opening balances; member exports are scoped to the logged-in member.
+- Group settings support separate minimum monthly SHARE and SOCIAL amounts.
+- Contributions can be allocated across one or more of four monthly weeks; weekly obligation view calculates each week's shortfall.
+- In-app notifications cover new loan applications and member loan decisions.
+- Leaders can send all-member or individual-member portal messages; members can read messages in the portal.
+- Normal members retain view-only loan access; loan payment posting remains restricted to authorised leaders.
+
+Run `flask --app wsgi:app init-db` after deployment to create the new V3.1 tables. This uses `db.create_all()` and does not drop or reset existing tables or records. Back up the production database first.
+
+### Existing database notification schema repair
+The `init-db` command includes an additive compatibility repair for existing `in_app_notification` tables missing `recipient_user_id`. It adds the column and index, and copies legacy `user_id` values where that column exists. It does not drop tables or clear records. Keep the Render start command as `flask --app wsgi.py init-db && gunicorn wsgi:app`.
+
+
+## V3.2 — Overdue management and dashboard integration
+- Added a member-specific **My Overdues** dashboard showing overdue loan instalments and weekly SHARE/SOCIAL contributions, with amount due, amount paid, unpaid balance, due date and days overdue.
+- Added a leaders' **Members with Overdues** dashboard showing member-level totals split by loan, SHARE and SOCIAL, oldest overdue date and overdue duration.
+- Added an overdue register with filters by member, as-at date and obligation type, plus Excel and PDF exports.
+- Loan instalments become overdue only after the due date has passed and only for their unpaid portion. Partial payments reduce the overdue balance; future instalments and fully paid instalments are excluded.
+- Weekly contribution obligations are due on the 7th, 14th, 21st and final calendar day of each month. Partial receipts are reflected against their selected week. Reversed transactions are excluded.
+- Overdue balances are obligations only; they are not treated as collected cash and do not increase M-Koba.
+- Added an additive `contribution_minimum_history` table to retain the monthly SHARE/SOCIAL rates by effective month. The existing records and financial tables are preserved; no destructive migration is used.
+- Existing notification models, routes, templates and notification-related logic were not changed as part of V3.2.
+
+## V3.2 validation notes
+Python syntax compilation, AST parsing, Jinja parsing and ZIP integrity are checked for this release. The packaging environment does not have Flask installed, so the full Flask test suite and live PostgreSQL/Render integration could not be executed here. Test against a separate database before production deployment.
+
+
+### V3.2.1 existing notification-table compatibility repair
+The `init-db` command now checks the existing `in_app_notification` table against all columns used by the current model: `recipient_user_id`, `title`, `body`, `target_url`, `created_at`, and `read_at`. Any missing columns are added in place. Where available, legacy recipient values (`user_id` or `recipient_id`) are copied into `recipient_user_id`; legacy message text (`message` or `content`) is copied into `body`. Existing rows are retained, and empty/default values are applied only where required for compatibility. No notification table or financial table is dropped or recreated.
+
+For Render, retain the Start Command: `flask --app wsgi.py init-db && gunicorn wsgi:app`. The schema repair runs only when `init-db` executes. Back up the production database before deployment.
+
+
+### December 2026 contribution commencement
+SHARE and SOCIAL minimum contribution obligations and related overdue calculations commence from 1 December 2026, using the effective-dated minimums configured in Group Settings. November 2026 SHARE/SOCIAL overdue obligations are excluded. Loan instalment overdue calculations continue unchanged for November and subsequent months. Existing November contribution transactions are retained.
+
+
+### November 2026 fixed contribution targets
+November 2026 contribution status displays a fixed target of TZS 80,000 SHARE and TZS 20,000 SOCIAL per member for the month, split evenly across four weeks (TZS 20,000 SHARE and TZS 5,000 SOCIAL per week). Actual posted transactions and weekly allocations are shown against these targets. November targets are informational only: they do not create SHARE/SOCIAL overdue obligations or notifications. Loan instalment arrears continue to be calculated normally. From 1 December 2026, the system applies the effective-dated SHARE and SOCIAL minimums configured in Group Settings; changes made for December or later do not alter the November targets.
+
+## V3.2.5 – Loan tracking role permissions
+- Members have view-only access to their own loan records, repayment schedule, balances, and loan receipt.
+- The loan issuance form is displayed only to Administrator, Chairman, Secretary, and Treasurer.
+- The loan creation POST endpoint rejects every role outside those leader roles, including direct/manual requests.
+- Repayment allocation controls are displayed only to Administrator, Chairman, Secretary, and Treasurer.
+- The repayment allocation endpoint is protected by the same leader-only role restriction.
+- Members cannot issue loans or allocate loan repayments; their existing loan application workflow remains separate.
+- Accountant access to loan tracking is read-only; loan issuance and repayment allocation are leader-only.
+
+## V3.2.6 dashboard and November contribution reminders
+
+- Leaders and administrators retain the group dashboard and can select an individual member to view that member's weekly SHARE/SOCIAL payments for the selected month, monthly totals, and outstanding loan principal/interest.
+- November 2026 contribution requirements are enforced as fixed monthly amounts: SHARE TZS 80,000 (TZS 20,000 per week) and SOCIAL TZS 20,000 (TZS 5,000 per week). Unpaid weekly balances become overdue after the 7th, 14th, 21st and final calendar day respectively.
+- From December 2026 onward, effective-dated Group Settings continue to determine monthly contribution requirements.
+- In-app reminders are created one day before each weekly due date and every day after the due date while the weekly balance remains unpaid. Notifications go to the member's active portal account (if linked) and active leaders/administrators. Repeated execution on the same date does not duplicate a reminder.
+- A Render Cron service is included in `render.yaml` and runs daily at 03:00 UTC (06:00 Tanzania time) using `flask --app wsgi.py send-contribution-reminders`. Configure the Cron service's `DATABASE_URL` to the same existing production database URL used by the web service and retain the same `SECRET_KEY`. Render Cron services may incur a separate charge; the web service and existing database must not be replaced.
+- The reminder dispatcher can also be run manually with `flask --app wsgi.py send-contribution-reminders`.
+- No financial records are deleted or reset by this update; no new database tables are required.
