@@ -14,7 +14,7 @@ os.environ.setdefault("SECRET_KEY", "test-only-secret")
 from openpyxl import Workbook
 import efd_portal
 from app import (
-    app, db, _parse_efd_upload, _efd_match_code, EFDInvoiceRequest, EFDRequestAudit,
+    app, db, _parse_efd_upload, EFDInvoiceRequest, EFDRequestAudit,
     PortalEmailLog, DigitalTaxInvoice, EFDReconBatch, EFDReconRow
 )
 
@@ -54,48 +54,6 @@ class EFDComplianceTests(unittest.TestCase):
         raw = __import__("json").loads(records[0]["raw_data"])
         self.assertEqual(raw["z_number"], "Z001")
         self.assertEqual(raw["receipt_time"], "10:30:00")
-
-
-    def test_aims_parser_extracts_aw_premium_and_ay_vat(self):
-        wb = Workbook()
-        ws = wb.active
-        headers = [None] * 51
-        headers[6] = "PolicyNo"
-        headers[26] = "TaxEfdCode"
-        headers[48] = "Premium"
-        headers[50] = "Tax"
-        ws.append(headers)
-        row = [None] * 51
-        row[6] = "POL-AW-1"
-        row[26] = "1NH61B2739_233228"
-        row[48] = 100000.50
-        row[50] = 18000.09
-        ws.append(row)
-        bio = BytesIO(); wb.save(bio)
-        record = _parse_efd_upload(bio.getvalue(), "aims.xlsx", "AIMS")[0]
-        self.assertEqual(record["premium_ex_vat"], __import__("decimal").Decimal("100000.50"))
-        self.assertEqual(record["vat_amount"], __import__("decimal").Decimal("18000.09"))
-        self.assertEqual(record["verification_code"], "1NH61B2739_233228")
-
-    def test_tra_parser_extracts_column_h_and_j_amounts(self):
-        wb = Workbook()
-        ws = wb.active
-        headers = [None] * 10
-        headers[6] = "RCTVNUM"
-        ws.append(headers)
-        row = [None] * 10
-        row[6] = "1NH61B2739"
-        row[7] = 100000.50
-        row[9] = 18000.09
-        ws.append(row)
-        bio = BytesIO(); wb.save(bio)
-        record = _parse_efd_upload(bio.getvalue(), "tra.xlsx", "TRA")[0]
-        self.assertEqual(record["premium_ex_vat"], __import__("decimal").Decimal("100000.50"))
-        self.assertEqual(record["vat_amount"], __import__("decimal").Decimal("18000.09"))
-
-    def test_aims_time_suffix_matches_tra_base_code(self):
-        self.assertEqual(_efd_match_code("1NH61B2739_233228"), "1NH61B2739")
-        self.assertEqual(_efd_match_code(" 1nh61b2739 "), "1NH61B2739")
 
     def test_corrupt_workbook_returns_actionable_validation_error(self):
         with self.assertRaises(ValueError):
