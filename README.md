@@ -144,3 +144,15 @@ The Tax Compliance Workspace includes an Investment WHT Credits register for ban
 - EFD Invoice Portal processing-history records can be deleted by Administrator and Tax Compliance. This removes the history entry only; the standalone portal does not persist the downloaded DOCX output.
 - No notification models, routes, templates, tables or notification behavior were intentionally changed.
 - See `CHANGELOG_V3_8_3_EFD_DELETE_AND_LARGE_UPLOAD_FIX.md` and `TEST_RESULTS_V3_8_3.md`.
+
+
+## Microsoft Hotmail/Outlook notification configuration (corrected)
+The application now uses only the dedicated Microsoft settings below. Legacy `SMTP_*` variables are deliberately ignored, so an old Yahoo `SMTP_HOST`, `SMTP_USERNAME` or `SMTP_FROM` value cannot override the Microsoft configuration.
+
+Set these environment variables in the Render web service and redeploy/restart:
+- `HOTMAIL_EMAIL` = your full Hotmail/Outlook email address
+- `HOTMAIL_APP_PASSWORD` = the Microsoft app password (secret; do not commit it)
+- `HOTMAIL_FROM` = the same authorised Hotmail/Outlook sender address
+- `CETTP_TAX_COMPLIANCE_EMAIL` = notification recipient(s), e.g. `faugusti@britam.co.tz`
+
+SMTP is fixed to `smtp-mail.outlook.com`, port `587`, with STARTTLS. Remove the old Yahoo values from Render (`SMTP_HOST`, `SMTP_USERNAME`, `SMTP_PASSWORD`, `SMTP_FROM`) to avoid confusion. The application does not have access to change Render environment variables automatically.

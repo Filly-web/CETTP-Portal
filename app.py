@@ -709,16 +709,16 @@ def _central_send_email(module, event_key, subject, body, recipients=None, refer
     recipients = recipients if recipients is not None else _notification_recipients()
     recipients = [str(x).strip() for x in (recipients or []) if str(x).strip()]
     recipient_label = ", ".join(recipients) if recipients else "NOT_CONFIGURED"
-    host = os.environ.get("SMTP_HOST", "smtp.mail.yahoo.com").strip()
+    host = "smtp-mail.outlook.com".strip()
     try:
-        port = int(os.environ.get("SMTP_PORT", "587"))
+        port = int("587")
     except (TypeError, ValueError):
         port = 587
-    username = os.environ.get("SMTP_USERNAME", "").strip()
-    password = os.environ.get("SMTP_PASSWORD", "")
-    sender = os.environ.get("SMTP_FROM", "temporarytin2026@yahoo.com").strip()
+    username = os.environ.get("HOTMAIL_EMAIL", "").strip()
+    password = os.environ.get("HOTMAIL_APP_PASSWORD", "")
+    sender = os.environ.get("HOTMAIL_FROM", username).strip()
     try:
-        timeout = max(5, min(int(os.environ.get("SMTP_TIMEOUT", "15")), 60))
+        timeout = max(5, min(int(os.environ.get("HOTMAIL_SMTP_TIMEOUT", "15")), 60))
     except (TypeError, ValueError):
         timeout = 15
 
@@ -727,7 +727,7 @@ def _central_send_email(module, event_key, subject, body, recipients=None, refer
     if not recipients:
         delivery_error = "No recipient configured."
     elif not username or not password or not sender:
-        delivery_error = "SMTP credentials incomplete. Set SMTP_USERNAME, SMTP_PASSWORD and SMTP_FROM in Render."
+        delivery_error = "SMTP credentials incomplete. Set HOTMAIL_EMAIL, HOTMAIL_APP_PASSWORD and HOTMAIL_FROM in Render."
     else:
         message = EmailMessage()
         message["Subject"] = subject or "CETTP notification"
@@ -738,7 +738,7 @@ def _central_send_email(module, event_key, subject, body, recipients=None, refer
         message.set_content(body or "")
         try:
             context = ssl.create_default_context()
-            if port == 465 or os.environ.get("SMTP_USE_SSL", "").strip().lower() in {"1", "true", "yes"}:
+            if port == 465 or os.environ.get("HOTMAIL_SMTP_USE_SSL", "").strip().lower() in {"1", "true", "yes"}:
                 with smtplib.SMTP_SSL(host, port, timeout=timeout, context=context) as server:
                     server.ehlo()
                     server.login(username, password)
@@ -746,7 +746,7 @@ def _central_send_email(module, event_key, subject, body, recipients=None, refer
             else:
                 with smtplib.SMTP(host, port, timeout=timeout) as server:
                     server.ehlo()
-                    if os.environ.get("SMTP_STARTTLS", "true").strip().lower() not in {"0", "false", "no"}:
+                    if os.environ.get("HOTMAIL_SMTP_STARTTLS", "true").strip().lower() not in {"0", "false", "no"}:
                         server.starttls(context=context)
                         server.ehlo()
                     server.login(username, password)
@@ -904,12 +904,12 @@ def tax_email_settings():
     if not _tax_required(): return redirect(url_for("home"))
     logs = PortalEmailLog.query.order_by(PortalEmailLog.created_at.desc(), PortalEmailLog.id.desc()).limit(100).all()
     return render_template("tax_email_settings.html", email_logs=logs,
-        smtp_host=os.environ.get("SMTP_HOST", "smtp.mail.yahoo.com"),
-        smtp_port=os.environ.get("SMTP_PORT", "587"),
-        smtp_username=os.environ.get("SMTP_USERNAME", ""),
-        smtp_from=os.environ.get("SMTP_FROM", "temporarytin2026@yahoo.com"),
+        smtp_host="smtp-mail.outlook.com",
+        smtp_port="587",
+        smtp_username=os.environ.get("HOTMAIL_EMAIL", ""),
+        smtp_from=os.environ.get("HOTMAIL_FROM", os.environ.get("HOTMAIL_EMAIL", "")),
         recipients=os.environ.get("CETTP_TAX_COMPLIANCE_EMAIL", ""),
-        configured=bool(os.environ.get("SMTP_USERNAME") and os.environ.get("SMTP_PASSWORD") and os.environ.get("SMTP_FROM")))
+        configured=bool(os.environ.get("HOTMAIL_EMAIL") and os.environ.get("HOTMAIL_APP_PASSWORD") and os.environ.get("HOTMAIL_FROM", os.environ.get("HOTMAIL_EMAIL"))))
 
 
 @app.route("/tax-email/test", methods=["POST"])
@@ -923,7 +923,7 @@ def tax_email_test():
         flash("Enter a test recipient or configure CETTP_TAX_COMPLIANCE_EMAIL.", "danger")
         return redirect(url_for("tax_email_settings"))
     subject = "CETTP email configuration test"
-    body = f"This is a test email from Britam CETTP.\n\nSent at (UTC): {datetime.utcnow():%Y-%m-%d %H:%M:%S}\nSMTP host: {os.environ.get('SMTP_HOST', 'smtp.mail.yahoo.com')}\nSMTP port: {os.environ.get('SMTP_PORT', '587')}\n\nIf you received this message, central CETTP email delivery is working."
+    body = f"This is a test email from Britam CETTP.\n\nSent at (UTC): {datetime.utcnow():%Y-%m-%d %H:%M:%S}\nSMTP host: {'smtp-mail.outlook.com'}\nSMTP port: {'587'}\n\nIf you received this message, central CETTP email delivery is working."
     ok, error = _central_send_email("email_settings", "configuration_test", subject, body, recipients=recipients)
     if ok: flash(f"Test email sent successfully to {', '.join(recipients)}.", "success")
     else: flash(f"Email test failed: {error or 'Unknown email delivery error'}", "danger")
