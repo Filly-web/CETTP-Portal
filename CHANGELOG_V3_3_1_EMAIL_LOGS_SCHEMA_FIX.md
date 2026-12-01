@@ -4,4 +4,4 @@
 - Backfills existing records with `general` before enforcing `NOT NULL`.
 - Adds the `module` index expected by the SQLAlchemy model.
 - Includes production migration and verification instructions.
-- Retains Yahoo SMTP and the existing CETTP modules; no production data reset.
+- Retains Microsoft Hotmail/Outlook SMTP and the existing CETTP modules; no production data reset.

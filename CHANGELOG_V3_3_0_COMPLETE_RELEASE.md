@@ -1,7 +1,7 @@
 # Britam CETTP V3.3.0 – Complete Release
 
 ## Implemented in this package
-- Central Yahoo SMTP delivery service shared by case workflow and Investment WHT reminders.
+- Central Microsoft Hotmail/Outlook SMTP delivery service shared by case workflow and Investment WHT reminders.
 - SMTP configuration via Render environment variables; no credentials embedded in source.
 - Central `portal_email_logs` audit table, email settings page and test-email route.
 - Individual Investment WHT edit/delete and safe imported-batch deletion, including associated reminder logs.
@@ -10,11 +10,11 @@
 - Existing PostgreSQL data and existing tables are retained. `db.create_all()` creates the new email log table if absent; it does not drop or reset tables.
 
 ## Render environment variables
-- `SMTP_HOST=smtp.mail.yahoo.com`
+- `SMTP_HOST=smtp-mail.outlook.com`
 - `SMTP_PORT=587`
-- `SMTP_USERNAME=temporarytin2026@yahoo.com`
-- `SMTP_PASSWORD=<Yahoo-generated App Password>`
-- `SMTP_FROM=temporarytin2026@yahoo.com`
+- `SMTP_USERNAME=<your Hotmail/Outlook email address>`
+- `SMTP_PASSWORD=<Microsoft account password or App Password, if required>`
+- `SMTP_FROM=<your Hotmail/Outlook email address>`
 - `SMTP_TIMEOUT=15` (optional; 5–60 seconds)
 - `CETTP_TAX_COMPLIANCE_EMAIL=<approved recipient(s)>`
 - `CETTP_INVESTMENT_WHT_EMAIL` (optional; falls back to CETTP_TAX_COMPLIANCE_EMAIL)
