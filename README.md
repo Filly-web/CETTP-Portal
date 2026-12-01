@@ -1,4 +1,4 @@
-# Britam CETTP V3.8.4 – Tax & Compliance Portal
+# Britam CETTP V3.8.3 – Tax & Compliance Portal
 
 Integrated internal portal for cancellation and endorsement tracking plus VAT and WHT reconciliation workflows.
 
@@ -77,25 +77,28 @@ The cancellation/endorsement workflow checks for repeated actions across initiat
 - Destructive actions use POST requests protected by Flask-WTF CSRF.
 
 
-## Centralized Microsoft Hotmail/Outlook SMTP email service (V3.8.4)
+## Centralized Yahoo SMTP email service (V3.3.0)
 
-All outbound CETTP email uses one central delivery function for case notifications, Investment WHT reminders and test messages. The Email Settings & Logs page displays non-secret settings and delivery history. No email password is stored in source code.
+All outbound CETTP email is routed through one central delivery function. It is used for new cancellation/endorsement case notifications, Investment WHT maturity and certificate reminders, and the email configuration test. The **Email Settings & Logs** workspace shows the active non-secret SMTP settings, sends a test message, and displays the latest 100 delivery attempts in the central `portal_email_logs` table. Existing case-level and Investment WHT reminder logs are retained for their respective workflows.
 
-Set these environment variables in the existing Render service:
+Configure these variables in the existing Render service environment:
 
-| Variable | Value |
+| Variable | Purpose |
 |---|---|
-| `SMTP_HOST` | `smtp-mail.outlook.com` |
-| `SMTP_PORT` | `587` |
-| `SMTP_STARTTLS` | `true` |
-| `SMTP_USERNAME` | Your full Hotmail/Outlook email address |
-| `SMTP_PASSWORD` | Your Microsoft account password or App Password, where required |
-| `SMTP_FROM` | Your full Hotmail/Outlook email address (may be the same as `SMTP_USERNAME`) |
-| `CETTP_TAX_COMPLIANCE_EMAIL` | The notification recipient address(es), separated by commas |
+| `SMTP_HOST` | Yahoo SMTP host; set to `smtp.mail.yahoo.com`. |
+| `SMTP_PORT` | `587` for STARTTLS (or `465` for implicit TLS). |
+| `SMTP_USERNAME` | `temporarytin2026@yahoo.com`. |
+| `SMTP_PASSWORD` | Yahoo-generated App Password. Store only as a Render secret; never commit it. |
+| `SMTP_FROM` | Approved sender address, normally `temporarytin2026@yahoo.com`. |
+| `SMTP_TIMEOUT` | Optional connection timeout in seconds; default 15, allowed range 5–60. |
+| `CETTP_TAX_COMPLIANCE_EMAIL` | Approved recipient(s), comma/semicolon separated. |
+| `CETTP_INVESTMENT_WHT_EMAIL` | Optional Investment WHT recipient override; falls back to `CETTP_TAX_COMPLIANCE_EMAIL`. |
+| `CETTP_EMAIL_TEST_TO` | Optional default test recipient. |
+| `CETTP_BASE_URL` | Public CETTP base URL used in case notification links. |
 
-The application defaults to Outlook SMTP host `smtp-mail.outlook.com` and port `587`; sender defaults to `SMTP_USERNAME` when `SMTP_FROM` is not separately set. Keep `SMTP_PASSWORD` exclusively in Render environment variables. Do not commit credentials to Git or the ZIP package.
+Use STARTTLS on port 587. The application does not embed any Yahoo App Password. A connection timeout is recorded with its exception type and detail in the central email log; email failure does not roll back case submission or other CETTP work. Render Free networking may still prevent outbound SMTP connections; this package improves diagnostics but cannot override hosting-provider network restrictions.
 
-Microsoft account security settings and tenant policies determine whether SMTP AUTH and an App Password are available. If SMTP AUTH is disabled for the account or organisation, SMTP delivery will not work until an authorised Microsoft 365 administrator enables an approved method. Render network egress must also permit outbound SMTP on port 587.
+Open **Email Settings & Logs** from the Tax Compliance sidebar to test delivery and inspect outcomes. All existing database tables and production records are preserved; startup `db.create_all()` creates the new central email audit table if it is not already present and does not drop or reset tables.
 
 
 ## In-app Tax Compliance notifications (no email required)
@@ -144,15 +147,3 @@ The Tax Compliance Workspace includes an Investment WHT Credits register for ban
 - EFD Invoice Portal processing-history records can be deleted by Administrator and Tax Compliance. This removes the history entry only; the standalone portal does not persist the downloaded DOCX output.
 - No notification models, routes, templates, tables or notification behavior were intentionally changed.
 - See `CHANGELOG_V3_8_3_EFD_DELETE_AND_LARGE_UPLOAD_FIX.md` and `TEST_RESULTS_V3_8_3.md`.
-
-
-## Microsoft Hotmail/Outlook notification configuration (corrected)
-The application now uses only the dedicated Microsoft settings below. Legacy `SMTP_*` variables are deliberately ignored, so an old Yahoo `SMTP_HOST`, `SMTP_USERNAME` or `SMTP_FROM` value cannot override the Microsoft configuration.
-
-Set these environment variables in the Render web service and redeploy/restart:
-- `HOTMAIL_EMAIL` = your full Hotmail/Outlook email address
-- `HOTMAIL_APP_PASSWORD` = the Microsoft app password (secret; do not commit it)
-- `HOTMAIL_FROM` = the same authorised Hotmail/Outlook sender address
-- `CETTP_TAX_COMPLIANCE_EMAIL` = notification recipient(s), e.g. `faugusti@britam.co.tz`
-
-SMTP is fixed to `smtp-mail.outlook.com`, port `587`, with STARTTLS. Remove the old Yahoo values from Render (`SMTP_HOST`, `SMTP_USERNAME`, `SMTP_PASSWORD`, `SMTP_FROM`) to avoid confusion. The application does not have access to change Render environment variables automatically.
