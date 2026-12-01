@@ -2,6 +2,14 @@
 
 Flask-based group savings and loan management portal. Currency: TZS. Production database: PostgreSQL on Render; local development defaults to SQLite.
 
+## V3.2.10 – Administrator monthly entry clearing
+- Added **Administration → Clear monthly entries**, restricted to Administrator role and protected by a selected-month confirmation phrase.
+- Deletes only Posted financial transactions dated in the selected month and Posted cash movements dated in that month. This includes posted contributions, loan disbursements and repayments.
+- Loans disbursed in the selected month are removed only when they have no linked transactions after month-end. If later linked entries exist, the entire operation is cancelled and rolled back.
+- For repayments against loans issued before the selected month, the relevant instalment paid amounts are reduced using the stored instalment reference in the repayment description. If the allocation cannot be verified, the operation is cancelled and rolled back.
+- Preserves member profiles, user accounts, opening balances, settings, contribution-rate history, applications, reconciliation records, older loans and entries dated outside the selected month. Existing notification-related code and database tables are not modified.
+- The operation is atomic: all changes commit together or roll back together. Take a database backup before use.
+
 ## V1.7 changes
 - Repayment History is optional; the Loan Register cumulative principal/interest paid figures can be imported without transaction-level receipt detail.
 - Repayment History totals or principal/interest split differences are recorded as Administrator review findings, not immediate upload errors. The full workbook is held until approval.
@@ -202,12 +210,24 @@ November 2026 contribution status displays a fixed target of TZS 80,000 SHARE an
 - Leaders and administrators retain the group dashboard and can select an individual member to view that member's weekly SHARE/SOCIAL payments for the selected month, monthly totals, and outstanding loan principal/interest.
 - November 2026 contribution requirements are enforced as fixed monthly amounts: SHARE TZS 80,000 (TZS 20,000 per week) and SOCIAL TZS 20,000 (TZS 5,000 per week). Unpaid weekly balances become overdue after the 7th, 14th, 21st and final calendar day respectively.
 - From December 2026 onward, effective-dated Group Settings continue to determine monthly contribution requirements.
-- In-app reminders are created one day before each weekly due date and every day after the due date while the weekly balance remains unpaid. Notifications go to the member's active portal account (if linked) and active leaders/administrators. Repeated execution on the same date does not duplicate a reminder.
-- A Render Cron service is included in `render.yaml` and runs daily at 03:00 UTC (06:00 Tanzania time) using `flask --app wsgi.py send-contribution-reminders`. Configure the Cron service's `DATABASE_URL` to the same existing production database URL used by the web service and retain the same `SECRET_KEY`. Render Cron services may incur a separate charge; the web service and existing database must not be replaced.
-- The reminder dispatcher can also be run manually with `flask --app wsgi.py send-contribution-reminders`.
 - No financial records are deleted or reset by this update; no new database tables are required.
 
 
 ### V3.2.7 notification compatibility fix
 
 The startup `init-db` command now safely makes the legacy `in_app_notification.case_id` column nullable when that column exists and is currently NOT NULL. This permits contribution reminders and other general notifications that are not associated with a case, while preserving existing notification rows and any foreign-key constraint. No table is dropped or recreated.
+
+## Notification tool removal
+The in-portal Notifications menu/page, notification creation hooks, reminder dispatcher, notification CLI command, and Render reminder Cron service have been removed. Overdue calculations and overdue reports remain available and operate without creating notifications. The existing `in_app_notification` database table and its records are left untouched; no notification schema migration, deletion, or database reset is performed. Portal Messages remain available as a separate communication feature.
+
+
+## V3.2.12 – Retroactive contribution minimum effective dates
+- Administrators can now select a past, current, or future month in Group Settings.
+- Monthly SHARE and SOCIAL minimums apply from the selected effective month until superseded by another effective-dated setting.
+- Overdue calculations and monthly contribution views use the rate effective for each month, so prior months can be corrected without rewriting later rate history.
+- No notification functionality or notification database schema is changed by this update.
+
+
+## Shared PostgreSQL database safety
+
+The Administrator Clear All Operational Data action uses an explicit SMART KIKOBA operational-table allowlist. It does not enumerate-and-delete every database table. It preserves member and user accounts, settings, contribution minimum history, notification tables, unknown tables, and tables used by other web services. If another service shares the exact same SMART KIKOBA tables rather than using separate tables/schema, those shared rows cannot be distinguished by table name alone; isolate that service with its own PostgreSQL schema/database or tenant identifier before using destructive clearing.
