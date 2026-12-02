@@ -253,7 +253,9 @@ class EFDReconRow(db.Model):
     customer_name = db.Column(db.String(255))
     customer_tin = db.Column(db.String(60))
     channel_name = db.Column(db.String(120))
-    amount = db.Column(db.String(60))
+    amount = db.Column(db.String(60))  # Legacy amount field retained for compatibility
+    premium_ex_vat = db.Column(db.Numeric(20, 2))
+    vat_amount = db.Column(db.Numeric(20, 2))
     raw_data = db.Column(db.Text)
     batch = db.relationship("EFDReconBatch", backref=db.backref("rows", cascade="all, delete-orphan", lazy=True))
 
@@ -1002,14 +1004,6 @@ def _notify_initiator(case, event_key, title, message):
 
 @app.route("/")
 def home():
-    # Keep the public welcome page for signed-out visitors. Authenticated users
-    # should always land in their role-specific workspace, not see the welcome
-    # page nested inside the authenticated application shell.
-    role = session.get("role")
-    if role == "initiator":
-        return redirect(url_for("initiator_dashboard"))
-    if role in ("tax", "admin"):
-        return redirect(url_for("dashboard"))
     return render_template("home.html")
 
 @app.route("/enter/tax", methods=["GET", "POST"])
@@ -1812,8 +1806,28 @@ def _vat_recon_analysis(period, batches):
 
 
 def _efd_code(value):
+    """Normalize a source verification code without changing its content."""
     return re.sub(r"\s+", "", str(value or "").strip()).upper()
 
+
+def _efd_match_code(value):
+    """AIMS appends _HHMMSS to TaxEfdCode; TRA stores only the base code."""
+    code = _efd_code(value)
+    return code.split("_", 1)[0] if code else ""
+
+
+def _efd_money(value):
+    """Convert Excel/CSV monetary values to Decimal without inventing zeroes."""
+    if value in (None, ""):
+        return None
+    if isinstance(value, Decimal):
+        return value.quantize(Decimal("0.01"))
+    cleaned = str(value).strip().replace(",", "")
+    cleaned = re.sub(r"[^0-9.\-]", "", cleaned)
+    try:
+        return Decimal(cleaned).quantize(Decimal("0.01")) if cleaned not in ("", ".", "-", "-.") else None
+    except InvalidOperation:
+        return None
 
 
 
@@ -1934,7 +1948,20 @@ def _parse_efd_upload(content, filename, source):
         name_col = _efd_col(headers, "ClientName", "Customer Name", "Name", "Taxpayer Name")
         tin_col = _efd_col(headers, "ClientTIN", "Customer TIN", "TIN")
         channel_col = _efd_col(headers, "TXNChannelName", "Transaction Channel", "Channel")
-        amount_col = _efd_col(headers, "GrossPremium", "Gross Premium", "Amount", "Total", "Receipt Amount")
+        # Prefer explicit headers; fall back to the agreed source report columns:
+        # AIMS AW = premium exclusive of VAT, AY = VAT; TRA H = VAT-exclusive,
+        # J = VAT. The original source layouts are retained in raw_data.
+        if source == "AIMS":
+            premium_col = _efd_col(headers, "Premium Exclusive of VAT", "Premium Ex VAT", "Taxable Premium")
+            vat_col = _efd_col(headers, "VAT Amount", "VAT", "VATAmount")
+            if premium_col is None: premium_col = 48  # Excel AW
+            if vat_col is None: vat_col = 50          # Excel AY
+        else:
+            premium_col = _efd_col(headers, "Amount Exclusive of VAT", "VAT Exclusive Amount", "Taxable Amount", "Amount")
+            vat_col = _efd_col(headers, "VAT Amount", "VAT", "VATAmount")
+            if premium_col is None: premium_col = 7   # Excel H
+            if vat_col is None: vat_col = 9           # Excel J
+        amount_col = premium_col
         receipt_time_col = _efd_col(headers, "Receipt Time", "RctTime", "Time")
         z_number_col = _efd_col(headers, "Z#", "Z Number", "ZNumber")
         # Keep only reconciliation-relevant values in raw_data, rather than
@@ -1944,7 +1971,8 @@ def _parse_efd_upload(content, filename, source):
             "policy_status": status_col, "transaction_type": txn_col,
             "transaction_date": date_col, "customer_name": name_col,
             "customer_tin": tin_col, "channel_name": channel_col,
-            "amount": amount_col, "receipt_time": receipt_time_col,
+            "amount": amount_col, "premium_ex_vat": premium_col,
+            "vat_amount": vat_col, "receipt_time": receipt_time_col,
             "z_number": z_number_col,
         }
         parsed = []
@@ -1969,7 +1997,9 @@ def _parse_efd_upload(content, filename, source):
                 "customer_name": str(_efd_parse_value(values, name_col) or "")[:255] if name_col is not None else None,
                 "customer_tin": str(_efd_parse_value(values, tin_col) or "")[:60] if tin_col is not None else None,
                 "channel_name": str(_efd_parse_value(values, channel_col) or "")[:120] if channel_col is not None else None,
-                "amount": str(_efd_parse_value(values, amount_col) or "")[:60] if amount_col is not None else None,
+                "amount": str(_efd_parse_value(values, amount_col) if _efd_parse_value(values, amount_col) is not None else "")[:60] if amount_col is not None else None,
+                "premium_ex_vat": _efd_money(_efd_parse_value(values, premium_col)),
+                "vat_amount": _efd_money(_efd_parse_value(values, vat_col)),
             }
             record["raw_data"] = json.dumps({
                 key: (str(_efd_parse_value(values, idx)) if _efd_parse_value(values, idx) is not None else None)
@@ -2013,19 +2043,39 @@ def efd_compliance_home():
     tra_codes = {}
     for row in aims_rows:
         if row.verification_code:
-            aims_codes.setdefault(_efd_code(row.verification_code), []).append(row)
+            aims_codes.setdefault(_efd_match_code(row.verification_code), []).append(row)
     for row in tra_rows:
         if row.verification_code:
-            tra_codes.setdefault(_efd_code(row.verification_code), []).append(row)
+            tra_codes.setdefault(_efd_match_code(row.verification_code), []).append(row)
     matched = sorted(set(aims_codes) & set(tra_codes))
     amount_discrepancies = []
+    financial_missing = []
+    matched_records = []
+    financial_tolerance = Decimal("0.01")
     for code in matched:
-        for aims_row in aims_codes[code]:
-            for tra_row in tra_codes[code]:
-                aims_amount = _efd_amount_decimal(aims_row.amount)
-                tra_amount = _efd_amount_decimal(tra_row.amount)
-                if aims_amount is not None and tra_amount is not None and aims_amount != tra_amount:
-                    amount_discrepancies.append((code, aims_row, tra_row, aims_amount, tra_amount))
+        # Never pair duplicate codes automatically: the match is ambiguous.
+        if len(aims_codes[code]) != 1 or len(tra_codes[code]) != 1:
+            continue
+        aims_row, tra_row = aims_codes[code][0], tra_codes[code][0]
+        ap = _efd_money(aims_row.premium_ex_vat)
+        tp = _efd_money(tra_row.premium_ex_vat)
+        av = _efd_money(aims_row.vat_amount)
+        tv = _efd_money(tra_row.vat_amount)
+        premium_diff = (ap - tp) if ap is not None and tp is not None else None
+        vat_diff = (av - tv) if av is not None and tv is not None else None
+        premium_status = "Not Available" if premium_diff is None else ("Match" if abs(premium_diff) <= financial_tolerance else "Variance")
+        vat_status = "Not Available" if vat_diff is None else ("Match" if abs(vat_diff) <= financial_tolerance else "Variance")
+        financial_status = "Variance" if "Variance" in (premium_status, vat_status) else ("Not Available" if "Not Available" in (premium_status, vat_status) else "Match")
+        record = {"code": code, "aims": aims_row, "tra": tra_row,
+                  "aims_premium": ap, "tra_premium": tp, "premium_difference": premium_diff,
+                  "aims_vat": av, "tra_vat": tv, "vat_difference": vat_diff,
+                  "premium_status": premium_status, "vat_status": vat_status,
+                  "financial_status": financial_status}
+        matched_records.append(record)
+        if financial_status == "Variance":
+            amount_discrepancies.append(record)
+        elif financial_status == "Not Available":
+            financial_missing.append(record)
     period_discrepancies = [
         ("AIMS", r) for r in aims_rows if _efd_period_mismatch(r, period)
     ] + [
@@ -2036,24 +2086,99 @@ def efd_compliance_home():
     duplicate_aims = [(code, rows) for code, rows in aims_codes.items() if len(rows) > 1]
     duplicate_tra = [(code, rows) for code, rows in tra_codes.items() if len(rows) > 1]
     cancelled = [r for r in aims_rows if (r.policy_status or "").upper() == "CANCELLED" or "CANCELLATION" in (r.transaction_type or "").upper()]
-    cancelled_codes_missing = [r for r in cancelled if r.verification_code and _efd_code(r.verification_code) not in tra_codes]
-    cancelled_still_in_tra = [r for r in cancelled if r.verification_code and _efd_code(r.verification_code) in tra_codes]
+    cancelled_codes_missing = [r for r in cancelled if r.verification_code and _efd_match_code(r.verification_code) not in tra_codes]
+    cancelled_still_in_tra = [r for r in cancelled if r.verification_code and _efd_match_code(r.verification_code) in tra_codes]
     no_code = [r for r in aims_rows if not r.verification_code]
     bankassurance_no_code = [r for r in no_code if "BANK" in (r.channel_name or "").upper()]
     if not batches.get("AIMS") or not batches.get("TRA"):
         monthly_status = "Awaiting Upload"
     elif (missing_tra or missing_aims or no_code or duplicate_aims or duplicate_tra
-          or cancelled or bankassurance_no_code or amount_discrepancies or period_discrepancies):
+          or cancelled or bankassurance_no_code or amount_discrepancies or financial_missing or period_discrepancies):
         monthly_status = "Exceptions Identified"
     else:
         monthly_status = "Reconciled"
+    financial_totals = {
+        "aims_premium": sum((_efd_money(r.premium_ex_vat) or Decimal("0") for r in aims_rows), Decimal("0")),
+        "aims_vat": sum((_efd_money(r.vat_amount) or Decimal("0") for r in aims_rows), Decimal("0")),
+        "tra_premium": sum((_efd_money(r.premium_ex_vat) or Decimal("0") for r in tra_rows), Decimal("0")),
+        "tra_vat": sum((_efd_money(r.vat_amount) or Decimal("0") for r in tra_rows), Decimal("0")),
+    }
+    financial_totals["premium_difference"] = financial_totals["aims_premium"] - financial_totals["tra_premium"]
+    financial_totals["vat_difference"] = financial_totals["aims_vat"] - financial_totals["tra_vat"]
+
+    # Independent pagination per reconciliation category. Summary counts above
+    # are calculated from the complete period before search or pagination.
+    search_query = request.args.get("q", "").strip().lower()
+    try:
+        page_size = int(request.args.get("page_size", "10"))
+    except (TypeError, ValueError):
+        page_size = 10
+    if page_size not in (10, 25, 50):
+        page_size = 10
+
+    def item_search_text(item):
+        if isinstance(item, dict):
+            values = [item.get("code", "")]
+            for key in ("aims", "tra"):
+                row = item.get(key)
+                if row is not None:
+                    values.extend([getattr(row, field, "") or "" for field in (
+                        "verification_code", "policy_number", "customer_name",
+                        "transaction_type", "transaction_date", "policy_status", "channel_name")])
+            return " ".join(map(str, values)).lower()
+        if isinstance(item, (tuple, list)):
+            return " ".join(item_search_text(value) for value in item).lower()
+        if isinstance(item, (str, int, float, Decimal)):
+            return str(item).lower()
+        return " ".join(str(getattr(item, field, "") or "") for field in (
+            "verification_code", "policy_number", "customer_name", "transaction_type",
+            "transaction_date", "policy_status", "channel_name")).lower()
+
+    category_values = {
+        "matched_records": matched_records, "missing_tra": missing_tra,
+        "missing_aims": missing_aims, "duplicate_aims": duplicate_aims,
+        "duplicate_tra": duplicate_tra, "cancelled": cancelled,
+        "cancelled_codes_missing": cancelled_codes_missing,
+        "cancelled_still_in_tra": cancelled_still_in_tra, "no_code": no_code,
+        "bankassurance_no_code": bankassurance_no_code,
+        "amount_discrepancies": amount_discrepancies,
+        "financial_missing": financial_missing,
+        "period_discrepancies": period_discrepancies,
+    }
+    category_counts = {key: len(values) for key, values in category_values.items()}
+    page_info = {}
+    page_args = request.args.to_dict(flat=True)
+    page_args.update({"period": period, "page_size": str(page_size)})
+    for key, values in category_values.items():
+        filtered = [item for item in values if not search_query or search_query in item_search_text(item)]
+        try:
+            page_number = max(1, int(request.args.get("page_" + key, "1")))
+        except (TypeError, ValueError):
+            page_number = 1
+        total = len(filtered)
+        pages = max(1, (total + page_size - 1) // page_size)
+        page_number = min(page_number, pages)
+        start = (page_number - 1) * page_size
+        page_args[f"page_{key}"] = str(max(1, page_number - 1))
+        previous_url = url_for("efd_compliance_home", **page_args) if page_number > 1 else None
+        page_args[f"page_{key}"] = str(min(pages, page_number + 1))
+        next_url = url_for("efd_compliance_home", **page_args) if page_number < pages else None
+        page_args[f"page_{key}"] = str(page_number)
+        page_info[key] = {"page": page_number, "pages": pages, "total": total,
+                          "start": start + 1 if total else 0,
+                          "end": min(start + page_size, total),
+                          "previous_url": previous_url, "next_url": next_url}
+        category_values[key] = filtered[start:start + page_size]
+
     return render_template("efd_compliance.html", periods=sorted(set(periods), reverse=True),
-        period=period, batches=batches, batch_history=batch_history, monthly_status=monthly_status, bankassurance_no_code=bankassurance_no_code,
+        period=period, batches=batches, batch_history=batch_history, monthly_status=monthly_status, bankassurance_no_code=category_values["bankassurance_no_code"],
+        matched_records=category_values["matched_records"], financial_missing=category_values["financial_missing"], financial_totals=financial_totals,
+        page_info=page_info, category_counts=category_counts, search_query=search_query, page_size=page_size,
         aims_count=len(aims_rows), tra_count=len(tra_rows),
-        matched_count=len(matched), missing_tra=missing_tra, missing_aims=missing_aims,
-        duplicate_aims=duplicate_aims, duplicate_tra=duplicate_tra, cancelled=cancelled,
-        cancelled_codes_missing=cancelled_codes_missing, cancelled_still_in_tra=cancelled_still_in_tra,
-        no_code=no_code, amount_discrepancies=amount_discrepancies,
+        matched_count=sum(1 for code in matched if len(aims_codes[code]) == 1 and len(tra_codes[code]) == 1), missing_tra=category_values["missing_tra"], missing_aims=category_values["missing_aims"],
+        duplicate_aims=category_values["duplicate_aims"], duplicate_tra=category_values["duplicate_tra"], cancelled=category_values["cancelled"],
+        cancelled_codes_missing=category_values["cancelled_codes_missing"], cancelled_still_in_tra=category_values["cancelled_still_in_tra"],
+        no_code=category_values["no_code"], amount_discrepancies=category_values["amount_discrepancies"],
         period_discrepancies=period_discrepancies)
 
 
@@ -2084,11 +2209,14 @@ def efd_compliance_upload():
         return redirect(url_for("efd_compliance_home", period=period))
     digest = hashlib.sha256(content).hexdigest()
     duplicate = EFDReconBatch.query.filter_by(period=period, source=source, file_sha256=digest).first()
-    if duplicate:
+    existing = EFDReconBatch.query.filter_by(period=period, source=source, is_current=True).first()
+    explicit_admin_replace = session.get("role") == "admin" and request.form.get("replace") == "yes"
+    # Permit an explicit Admin replacement of an older import of the same file.
+    # This is needed when an import is reprocessed after adding new source fields.
+    if duplicate and not (existing and explicit_admin_replace):
         flash("This exact file has already been uploaded for the selected month.", "warning")
         return redirect(url_for("efd_compliance_home", period=period))
-    existing = EFDReconBatch.query.filter_by(period=period, source=source, is_current=True).first()
-    if existing and (session.get("role") != "admin" or request.form.get("replace") != "yes"):
+    if existing and not explicit_admin_replace:
         flash(f"A {source} batch already exists for {period}. Only CETTP Admin can replace it; confirm replacement explicitly.", "warning")
         return redirect(url_for("efd_compliance_home", period=period))
     try:
@@ -2187,26 +2315,43 @@ def efd_compliance_export():
     tra_rows = batches.get("TRA").rows if batches.get("TRA") else []
     aims_codes, tra_codes = {}, {}
     for row in aims_rows:
-        if row.verification_code: aims_codes.setdefault(_efd_code(row.verification_code), []).append(row)
+        if row.verification_code: aims_codes.setdefault(_efd_match_code(row.verification_code), []).append(row)
     for row in tra_rows:
-        if row.verification_code: tra_codes.setdefault(_efd_code(row.verification_code), []).append(row)
+        if row.verification_code: tra_codes.setdefault(_efd_match_code(row.verification_code), []).append(row)
     wb = Workbook()
     summary = wb.active
     summary.title = "Monthly Summary"
     summary.append(["EFD Compliance Reconciliation", period])
     summary.append(["AIMS records", len(aims_rows)])
     summary.append(["TRA records", len(tra_rows)])
-    summary.append(["Matched verification codes", len(set(aims_codes) & set(tra_codes))])
+    summary.append(["Matched verification codes (unique one-to-one)", sum(1 for c in set(aims_codes) & set(tra_codes) if len(aims_codes[c]) == 1 and len(tra_codes[c]) == 1)])
+    summary.append(["Ambiguous duplicate code groups", sum(1 for c in set(aims_codes) & set(tra_codes) if len(aims_codes[c]) > 1 or len(tra_codes[c]) > 1)])
     summary.append(["AIMS codes missing in TRA", sum(len(v) for k,v in aims_codes.items() if k not in tra_codes)])
     summary.append(["TRA codes missing in AIMS", sum(len(v) for k,v in tra_codes.items() if k not in aims_codes)])
     summary.append(["AIMS records without code", sum(1 for r in aims_rows if not r.verification_code)])
+    matched_records = []
     amount_discrepancies = []
-    for code in set(aims_codes) & set(tra_codes):
-        for ar in aims_codes[code]:
-            for tr in tra_codes[code]:
-                aa, ta = _efd_amount_decimal(ar.amount), _efd_amount_decimal(tr.amount)
-                if aa is not None and ta is not None and aa != ta:
-                    amount_discrepancies.append([code, ar.row_number, tr.row_number, str(aa), str(ta)])
+    financial_missing = []
+    for code in sorted(set(aims_codes) & set(tra_codes)):
+        if len(aims_codes[code]) != 1 or len(tra_codes[code]) != 1:
+            continue
+        ar, tr = aims_codes[code][0], tra_codes[code][0]
+        ap, tp = _efd_money(ar.premium_ex_vat), _efd_money(tr.premium_ex_vat)
+        av, tv = _efd_money(ar.vat_amount), _efd_money(tr.vat_amount)
+        pdiff = ap - tp if ap is not None and tp is not None else None
+        vdiff = av - tv if av is not None and tv is not None else None
+        pstatus = "Not Available" if pdiff is None else ("Match" if abs(pdiff) <= Decimal("0.01") else "Variance")
+        vstatus = "Not Available" if vdiff is None else ("Match" if abs(vdiff) <= Decimal("0.01") else "Variance")
+        fstatus = "Variance" if "Variance" in (pstatus, vstatus) else ("Not Available" if "Not Available" in (pstatus, vstatus) else "Match")
+        matched_records.append([ar.policy_number, ar.customer_name, ar.transaction_type,
+            ar.verification_code, code, tr.verification_code,
+            ap, av, tp, tv, pdiff, vdiff, "Matched", fstatus])
+        if fstatus == "Variance":
+            amount_discrepancies.append([code, ar.policy_number, ar.row_number, tr.row_number,
+                ap, tp, pdiff, av, tv, vdiff])
+        elif fstatus == "Not Available":
+            financial_missing.append([code, ar.policy_number, ar.row_number, tr.row_number,
+                ap, av, tp, tv, pstatus, vstatus])
     period_discrepancies = [
         [source, r.row_number, r.verification_code, r.transaction_date]
         for source, rows in (("AIMS", aims_rows), ("TRA", tra_rows))
@@ -2216,6 +2361,21 @@ def efd_compliance_export():
     summary.append(["Out-of-period dates", len(period_discrepancies)])
     summary.append(["Cancelled AIMS transactions", sum(1 for r in aims_rows if (r.policy_status or "").upper()=="CANCELLED" or "CANCELLATION" in (r.transaction_type or "").upper())])
     summary.append(["Bankassurance without code", sum(1 for r in aims_rows if not r.verification_code and "BANK" in (r.channel_name or "").upper())])
+    sum_amt = lambda rows, attr: sum((_efd_money(getattr(r, attr)) or Decimal("0") for r in rows), Decimal("0"))
+    aims_premium_total, aims_vat_total = sum_amt(aims_rows, "premium_ex_vat"), sum_amt(aims_rows, "vat_amount")
+    tra_premium_total, tra_vat_total = sum_amt(tra_rows, "premium_ex_vat"), sum_amt(tra_rows, "vat_amount")
+    summary.append(["AIMS premium exclusive of VAT", str(aims_premium_total)])
+    summary.append(["AIMS VAT", str(aims_vat_total)])
+    summary.append(["TRA amount exclusive of VAT", str(tra_premium_total)])
+    summary.append(["TRA VAT", str(tra_vat_total)])
+    summary.append(["Aggregate premium difference (AIMS less TRA)", str(aims_premium_total-tra_premium_total)])
+    summary.append(["Aggregate VAT difference (AIMS less TRA)", str(aims_vat_total-tra_vat_total)])
+    summary.append(["Matched policy-level financial variances", len(amount_discrepancies)])
+    summary.append(["Matched policy-level amounts unavailable", len(financial_missing)])
+    summary.append(["AIMS rows missing premium amount", sum(1 for r in aims_rows if _efd_money(r.premium_ex_vat) is None)])
+    summary.append(["AIMS rows missing VAT amount", sum(1 for r in aims_rows if _efd_money(r.vat_amount) is None)])
+    summary.append(["TRA rows missing exclusive amount", sum(1 for r in tra_rows if _efd_money(r.premium_ex_vat) is None)])
+    summary.append(["TRA rows missing VAT amount", sum(1 for r in tra_rows if _efd_money(r.vat_amount) is None)])
     def add_sheet(title, headers, rows):
         ws = wb.create_sheet(title); ws.append(headers)
         for row in rows: ws.append(row)
@@ -2226,15 +2386,21 @@ def efd_compliance_export():
         for col in ws.columns:
             letter = get_column_letter(col[0].column)
             ws.column_dimensions[letter].width = min(max(max(len(str(c.value or "")) for c in col[:250])+2, 12), 40)
-    add_sheet("AIMS Missing in TRA", ["AIMS row","Verification code","Policy","Status","Transaction type","Date","Customer","TIN","Amount"],
-        [[r.row_number,r.verification_code,r.policy_number,r.policy_status,r.transaction_type,r.transaction_date,r.customer_name,r.customer_tin,r.amount] for k,rs in aims_codes.items() if k not in tra_codes for r in rs])
-    add_sheet("TRA Missing in AIMS", ["TRA row","Verification code","Reference / policy","Type","Date","Customer","TIN","Amount"],
-        [[r.row_number,r.verification_code,r.policy_number,r.transaction_type,r.transaction_date,r.customer_name,r.customer_tin,r.amount] for k,rs in tra_codes.items() if k not in aims_codes for r in rs])
-    add_sheet("Cancelled AIMS", ["AIMS row","Policy","Verification code","Status","Transaction type","Code in TRA"],
-        [[r.row_number,r.policy_number,r.verification_code,r.policy_status,r.transaction_type,"Yes" if r.verification_code and _efd_code(r.verification_code) in tra_codes else "No / no code"] for r in aims_rows if (r.policy_status or "").upper()=="CANCELLED" or "CANCELLATION" in (r.transaction_type or "").upper()])
-    add_sheet("Missing EFD Code", ["AIMS row","Policy","Status","Transaction type","Channel","Customer","TIN","Amount"],
-        [[r.row_number,r.policy_number,r.policy_status,r.transaction_type,r.channel_name,r.customer_name,r.customer_tin,r.amount] for r in aims_rows if not r.verification_code])
-    add_sheet("Amount Discrepancies", ["Verification code","AIMS row","TRA row","AIMS amount","TRA amount"], amount_discrepancies)
+    add_sheet("Policy Reconciliation", ["Policy Number","Customer","Transaction Type","Original AIMS Code","Normalised Code","TRA Code","AIMS Premium Ex VAT","AIMS VAT","TRA Ex VAT","TRA VAT","Premium Difference","VAT Difference","EFD Verification Status","Financial Status"], matched_records)
+    add_sheet("AIMS Missing in TRA", ["AIMS row","Verification code","Policy","Status","Transaction type","Date","Customer","TIN","Premium Ex VAT","VAT"],
+        [[r.row_number,r.verification_code,r.policy_number,r.policy_status,r.transaction_type,r.transaction_date,r.customer_name,r.customer_tin,r.premium_ex_vat,r.vat_amount] for k,rs in aims_codes.items() if k not in tra_codes for r in rs])
+    add_sheet("TRA Missing in AIMS", ["TRA row","Verification code","Reference / policy","Type","Date","Customer","TIN","Amount Ex VAT","VAT"],
+        [[r.row_number,r.verification_code,r.policy_number,r.transaction_type,r.transaction_date,r.customer_name,r.customer_tin,r.premium_ex_vat,r.vat_amount] for k,rs in tra_codes.items() if k not in aims_codes for r in rs])
+    add_sheet("Duplicate AIMS Codes", ["Normalised Code","AIMS row","Original Verification Code","Policy","Customer","Transaction Type","Premium Ex VAT","VAT"],
+        [[code,r.row_number,r.verification_code,r.policy_number,r.customer_name,r.transaction_type,r.premium_ex_vat,r.vat_amount] for code,rows in aims_codes.items() if len(rows)>1 for r in rows])
+    add_sheet("Duplicate TRA Codes", ["Normalised Code","TRA row","TRA Verification Code","Policy / Reference","Customer","Transaction Type","Amount Ex VAT","VAT"],
+        [[code,r.row_number,r.verification_code,r.policy_number,r.customer_name,r.transaction_type,r.premium_ex_vat,r.vat_amount] for code,rows in tra_codes.items() if len(rows)>1 for r in rows])
+    add_sheet("Cancelled AIMS", ["AIMS row","Policy","Verification code","Status","Transaction type","Code in TRA","Premium Ex VAT","VAT"],
+        [[r.row_number,r.policy_number,r.verification_code,r.policy_status,r.transaction_type,"Yes" if r.verification_code and _efd_match_code(r.verification_code) in tra_codes else "No / no code",r.premium_ex_vat,r.vat_amount] for r in aims_rows if (r.policy_status or "").upper()=="CANCELLED" or "CANCELLATION" in (r.transaction_type or "").upper()])
+    add_sheet("Missing EFD Code", ["AIMS row","Policy","Status","Transaction type","Channel","Customer","TIN","Premium Ex VAT","VAT"],
+        [[r.row_number,r.policy_number,r.policy_status,r.transaction_type,r.channel_name,r.customer_name,r.customer_tin,r.premium_ex_vat,r.vat_amount] for r in aims_rows if not r.verification_code])
+    add_sheet("Amount Discrepancies", ["Verification code","Policy","AIMS row","TRA row","AIMS Premium Ex VAT","TRA Premium Ex VAT","Premium Difference","AIMS VAT","TRA VAT","VAT Difference"], amount_discrepancies)
+    add_sheet("Amounts Unavailable", ["Verification code","Policy","AIMS row","TRA row","AIMS Premium Ex VAT","AIMS VAT","TRA Ex VAT","TRA VAT","Premium Status","VAT Status"], financial_missing)
     add_sheet("Period Discrepancies", ["Source","Row","Verification code","Transaction / receipt date"], period_discrepancies)
     data=BytesIO(); wb.save(data); data.seek(0)
     return send_file(data,mimetype="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",as_attachment=True,download_name=f"CETTP_EFD_Compliance_{period}.xlsx")
@@ -4785,8 +4951,37 @@ def _run_safe_startup_migrations():
         logger.exception("Portal email log startup migration failed")
 
 
+def _ensure_cettp_schema():
+    """Create missing CETTP tables only when the target is recognisably CETTP.
+
+    An empty database is allowed for a first installation. A non-empty database
+    containing no CETTP anchor tables is treated as a likely wrong/shared DB and
+    startup fails closed instead of creating a second empty application schema.
+    Existing tables and rows are never dropped, truncated or rewritten here.
+    """
+    try:
+        before = set(inspect(db.engine).get_table_names())
+        anchors = {"cettp_users", "case", "efd_recon_batches"}
+        if before and not (before & anchors):
+            raise RuntimeError(
+                "Connected database is non-empty but no CETTP anchor table was found. "
+                "Refusing automatic table creation; verify DATABASE_URL before deployment."
+            )
+        db.create_all()  # SQLAlchemy checkfirst creates missing tables only.
+        after = set(inspect(db.engine).get_table_names())
+        created = sorted(after - before)
+        if created:
+            logger.warning("CETTP safe schema check created missing tables: %s", ", ".join(created))
+        else:
+            logger.info("CETTP safe schema check: all model tables already exist")
+        return True
+    except Exception:
+        logger.exception("CETTP safe schema check failed; verify DATABASE_URL and restore point before proceeding")
+        raise
+
+
 with app.app_context():
-    db.create_all()
+    _ensure_cettp_schema()
     # Bootstrap the designated environment administrator without overwriting a healthy
     # active Admin password on every restart. Repair only this configured account.
     bootstrap_email = os.environ.get("CETTP_ADMIN_EMAIL", "").strip().lower()
@@ -4824,6 +5019,12 @@ with app.app_context():
                 connection.execute(text('ALTER TABLE wht_tin_batch ADD COLUMN period VARCHAR(7)'))
             if inspector.has_table('supplier_tin_master') and 'created_import_batch_id' not in {c['name'] for c in inspector.get_columns('supplier_tin_master')}:
                 connection.execute(text('ALTER TABLE supplier_tin_master ADD COLUMN created_import_batch_id INTEGER'))
+            if inspector.has_table('efd_recon_rows'):
+                efd_columns = {c['name'] for c in inspector.get_columns('efd_recon_rows')}
+                if 'premium_ex_vat' not in efd_columns:
+                    connection.execute(text('ALTER TABLE efd_recon_rows ADD COLUMN premium_ex_vat NUMERIC(20,2)'))
+                if 'vat_amount' not in efd_columns:
+                    connection.execute(text('ALTER TABLE efd_recon_rows ADD COLUMN vat_amount NUMERIC(20,2)'))
     except Exception:
         logger.exception('WHT TIN Matching additive migration failed')
     _run_safe_startup_migrations()

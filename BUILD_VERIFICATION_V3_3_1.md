@@ -11,7 +11,7 @@
 - Existing pytest suite could not be collected because Flask is not installed
   in the packaging runtime (`ModuleNotFoundError: No module named 'flask'`).
 - No live PostgreSQL migration, Render deployment, full Flask integration
-  test, or Microsoft Hotmail/Outlook SMTP connectivity test was performed.
+  test, or Yahoo SMTP connectivity test was performed.
 
 ## V3.3.2 migration behavior
 - Application startup now runs a safe, idempotent migration after `db.create_all()`.
