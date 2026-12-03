@@ -147,3 +147,14 @@ The Tax Compliance Workspace includes an Investment WHT Credits register for ban
 - EFD Invoice Portal processing-history records can be deleted by Administrator and Tax Compliance. This removes the history entry only; the standalone portal does not persist the downloaded DOCX output.
 - No notification models, routes, templates, tables or notification behavior were intentionally changed.
 - See `CHANGELOG_V3_8_3_EFD_DELETE_AND_LARGE_UPLOAD_FIX.md` and `TEST_RESULTS_V3_8_3.md`.
+
+
+## V3.9.0 — Unified Login and Bank Reconciliation
+
+- One public sign-in route (`/login`) authenticates registered CETTP users. Initiators route to `/initiator`; Tax Compliance and Administrators route to `/dashboard`. Administrator sessions retain the existing tax workspace role plus the administrator flag to preserve legacy module authorization.
+- `/` and logout now lead to the common login route; legacy `/enter/tax` and `/enter/initiator` routes remain compatibility redirects.
+- Bank Reconciliation is available to Tax Compliance and Administrator accounts at `/bank-reconciliation`.
+- Eight standard bank/collection accounts are seeded additively when the new account table is empty. Administrator account additions use unique internal account codes, so the four 007008 collection channels remain distinct.
+- Imports support `.xlsx` and `.csv` with standard-header detection for bank, GL and cashbook rows. Imports are period-specific and stored in new `bank_recon_*` tables.
+- Existing production tables and records are not dropped or truncated. New tables are created with SQLAlchemy `checkfirst` startup schema handling.
+- See `README_V3_9_0_DEPLOYMENT.md` and `migrations/V3_9_0_bank_reconciliation_additive.sql`.

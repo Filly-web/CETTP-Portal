@@ -1004,7 +1004,9 @@ def _notify_initiator(case, event_key, title, message):
 
 @app.route("/")
 def home():
-    return render_template("home.html")
+    if session.get("role"):
+        return redirect(url_for("initiator_dashboard" if session.get("role") == "initiator" else "dashboard"))
+    return redirect(url_for("login"))
 
 @app.route("/enter/tax", methods=["GET", "POST"])
 def enter_tax_role():
@@ -1024,6 +1026,8 @@ def login():
         user = CETTPUser.query.filter(func.lower(CETTPUser.email) == email).first()
         if user and user.active and check_password_hash(user.password_hash, password):
             session.clear()
+            # Keep the established tax workspace role for administrators so existing
+            # tax-module guards and navigation remain backward compatible.
             session["role"] = "initiator" if user.role == "initiator" else "tax"
             session["is_admin"] = (user.role == "admin")
             session["user_id"] = user.id
@@ -1196,7 +1200,7 @@ Britam Insurance (Tanzania) Limited
 @app.route("/logout")
 def logout():
     session.clear()
-    return redirect(url_for("home"))
+    return redirect(url_for("login"))
 
 @app.route("/dashboard")
 def dashboard():
@@ -4855,7 +4859,462 @@ def tax_vat_control_export():
 
 @app.route("/health")
 def health():
-    return jsonify(status="ok", application="CETTP Tax Compliance & Cancellation Tracking Portal", version="3.8.1-efd-monthly-compliance")
+    return jsonify(status="ok", application="CETTP Tax Compliance & Cancellation Tracking Portal", version="3.9.0-unified-login-bank-reconciliation")
+
+
+
+# ---------------------------------------------------------------------------
+# V3.9.0 — Bank Reconciliation (additive schema only)
+# ---------------------------------------------------------------------------
+from sqlalchemy import Numeric, ForeignKey, UniqueConstraint
+from sqlalchemy.orm import relationship
+from werkzeug.utils import secure_filename
+from datetime import date as _date
+from decimal import Decimal as _Decimal
+from difflib import SequenceMatcher
+from collections import defaultdict
+
+class BankReconAccount(db.Model):
+    __tablename__ = "bank_recon_accounts"
+    id = db.Column(db.Integer, primary_key=True)
+    account_code = db.Column(db.String(40), unique=True, nullable=False, index=True)
+    account_number = db.Column(db.String(80), nullable=False, index=True)
+    account_name = db.Column(db.String(180), nullable=False)
+    responsible_officer = db.Column(db.String(160), nullable=False, default="Filbert")
+    bank_name = db.Column(db.String(120))
+    gl_account_code = db.Column(db.String(80))
+    active = db.Column(db.Boolean, nullable=False, default=True)
+    created_at = db.Column(db.DateTime, nullable=False, default=datetime.utcnow)
+
+class BankReconPeriod(db.Model):
+    __tablename__ = "bank_recon_periods"
+    id = db.Column(db.Integer, primary_key=True)
+    account_id = db.Column(db.Integer, ForeignKey("bank_recon_accounts.id"), nullable=False, index=True)
+    period = db.Column(db.String(7), nullable=False, index=True)
+    status = db.Column(db.String(40), nullable=False, default="Not Started")
+    date_tolerance = db.Column(db.Integer, nullable=False, default=3)
+    bank_opening = db.Column(Numeric(18,2), nullable=True)
+    bank_closing = db.Column(Numeric(18,2), nullable=True)
+    book_opening = db.Column(Numeric(18,2), nullable=True)
+    book_closing = db.Column(Numeric(18,2), nullable=True)
+    prepared_by = db.Column(db.String(160))
+    reviewed_by = db.Column(db.String(160))
+    approved_by = db.Column(db.String(160))
+    created_at = db.Column(db.DateTime, nullable=False, default=datetime.utcnow)
+    updated_at = db.Column(db.DateTime, nullable=False, default=datetime.utcnow, onupdate=datetime.utcnow)
+    __table_args__ = (UniqueConstraint("account_id", "period", name="uq_bank_recon_account_period"),)
+
+class BankReconBatch(db.Model):
+    __tablename__ = "bank_recon_batches"
+    id = db.Column(db.Integer, primary_key=True)
+    period_id = db.Column(db.Integer, ForeignKey("bank_recon_periods.id"), nullable=False, index=True)
+    source_type = db.Column(db.String(30), nullable=False) # BANK / GL / CASHBOOK
+    filename = db.Column(db.String(255), nullable=False)
+    uploaded_by = db.Column(db.String(160))
+    uploaded_at = db.Column(db.DateTime, nullable=False, default=datetime.utcnow)
+    row_count = db.Column(db.Integer, nullable=False, default=0)
+
+class BankReconTransaction(db.Model):
+    __tablename__ = "bank_recon_transactions"
+    id = db.Column(db.Integer, primary_key=True)
+    period_id = db.Column(db.Integer, ForeignKey("bank_recon_periods.id"), nullable=False, index=True)
+    batch_id = db.Column(db.Integer, ForeignKey("bank_recon_batches.id"), nullable=False, index=True)
+    source_type = db.Column(db.String(20), nullable=False)
+    transaction_date = db.Column(db.Date, nullable=False, index=True)
+    value_date = db.Column(db.Date)
+    reference = db.Column(db.String(180))
+    normalized_reference = db.Column(db.String(180), index=True)
+    description = db.Column(db.String(1000))
+    debit = db.Column(Numeric(18,2), nullable=False, default=0)
+    credit = db.Column(Numeric(18,2), nullable=False, default=0)
+    amount = db.Column(Numeric(18,2), nullable=False)
+    running_balance = db.Column(Numeric(18,2))
+    currency = db.Column(db.String(10), default="TZS")
+    match_status = db.Column(db.String(30), nullable=False, default="Unmatched")
+    created_at = db.Column(db.DateTime, nullable=False, default=datetime.utcnow)
+
+class BankReconMatch(db.Model):
+    __tablename__ = "bank_recon_matches"
+    id = db.Column(db.Integer, primary_key=True)
+    period_id = db.Column(db.Integer, ForeignKey("bank_recon_periods.id"), nullable=False, index=True)
+    match_type = db.Column(db.String(30), nullable=False, default="one-to-one")
+    method = db.Column(db.String(80), nullable=False)
+    confidence = db.Column(db.String(30), nullable=False)
+    amount = db.Column(Numeric(18,2), nullable=False)
+    created_by = db.Column(db.String(160))
+    created_at = db.Column(db.DateTime, nullable=False, default=datetime.utcnow)
+
+class BankReconMatchItem(db.Model):
+    __tablename__ = "bank_recon_match_items"
+    id = db.Column(db.Integer, primary_key=True)
+    match_id = db.Column(db.Integer, ForeignKey("bank_recon_matches.id"), nullable=False, index=True)
+    transaction_id = db.Column(db.Integer, ForeignKey("bank_recon_transactions.id"), nullable=False, unique=True, index=True)
+
+class BankReconException(db.Model):
+    __tablename__ = "bank_recon_exceptions"
+    id = db.Column(db.Integer, primary_key=True)
+    period_id = db.Column(db.Integer, ForeignKey("bank_recon_periods.id"), nullable=False, index=True)
+    transaction_id = db.Column(db.Integer, ForeignKey("bank_recon_transactions.id"), nullable=True, index=True)
+    category = db.Column(db.String(80), nullable=False, default="Unidentified Transactions")
+    explanation = db.Column(db.Text)
+    responsible_officer = db.Column(db.String(160))
+    expected_resolution_date = db.Column(db.Date)
+    status = db.Column(db.String(30), nullable=False, default="Open")
+    created_at = db.Column(db.DateTime, nullable=False, default=datetime.utcnow)
+
+class BankReconApproval(db.Model):
+    __tablename__ = "bank_recon_approvals"
+    id = db.Column(db.Integer, primary_key=True)
+    period_id = db.Column(db.Integer, ForeignKey("bank_recon_periods.id"), nullable=False, index=True)
+    action = db.Column(db.String(30), nullable=False)
+    comments = db.Column(db.Text)
+    actor = db.Column(db.String(160))
+    created_at = db.Column(db.DateTime, nullable=False, default=datetime.utcnow)
+
+class BankReconAuditLog(db.Model):
+    __tablename__ = "bank_recon_audit_logs"
+    id = db.Column(db.Integer, primary_key=True)
+    period_id = db.Column(db.Integer, ForeignKey("bank_recon_periods.id"), nullable=True, index=True)
+    action = db.Column(db.String(100), nullable=False)
+    details = db.Column(db.Text)
+    actor = db.Column(db.String(160))
+    created_at = db.Column(db.DateTime, nullable=False, default=datetime.utcnow)
+
+BANK_RECON_SEED = [
+    ("108505487100","108505487100","STANDARD CHARTERED BANK (MAIN)","Filbert"),
+    ("007008-AIRTEL","007008","EAZY BIMA AIRTEL","Filbert"),
+    ("007008-VODACOM","007008","EAZY BIMA VODACOM","Filbert"),
+    ("007008-YAS","007008","EAZY BIMA TIGO (YAS)","Filbert"),
+    ("007008-HALOTEL","007008","EAZYBIMA HALOTEL","Filbert"),
+    ("921417","921417","VODABIMA","Filbert"),
+    ("60306065","60306065","SELCOM AC","Filbert"),
+    ("052339200009","052339200009","BOA BANK","Filbert"),
+]
+BANK_RECON_EXCEPTION_CATEGORIES = [
+    "Deposits in Transit","Outstanding Cheques","Bank Charges","Direct Bank Credits",
+    "Direct Bank Debits","Interest Income","Returned Cheques","Bank Errors",
+    "GL / Cashbook Errors","Unidentified Transactions","Other Timing Differences"
+]
+
+def _bank_recon_access():
+    if session.get("role") not in ("tax", "admin") and not session.get("is_admin"):
+        abort(403)
+
+def _bank_recon_admin():
+    _bank_recon_access()
+    if not session.get("is_admin"):
+        abort(403)
+
+def _bank_recon_audit(period_id, action, details=""):
+    db.session.add(BankReconAuditLog(period_id=period_id, action=action,
+        details=(details or "")[:4000], actor=session.get("actor_name","Unknown")))
+
+def _bank_recon_normalize_ref(value):
+    return re.sub(r"[^A-Z0-9]", "", (value or "").strip().upper())
+
+def _bank_recon_parse_date(value):
+    if isinstance(value, datetime): return value.date()
+    if isinstance(value, _date): return value
+    if value is None or str(value).strip()=="": raise ValueError("Transaction date is required")
+    s=str(value).strip()
+    for fmt in ("%Y-%m-%d","%d/%m/%Y","%d-%m-%Y","%m/%d/%Y","%d.%m.%Y"):
+        try: return datetime.strptime(s[:10],fmt).date()
+        except ValueError: pass
+    try: return datetime.fromisoformat(s).date()
+    except Exception: raise ValueError(f"Invalid date: {s}")
+
+def _bank_recon_money(value):
+    if value is None or str(value).strip()=="": return _Decimal("0.00")
+    s=str(value).strip().replace(",","").replace("TZS","").replace(" ","")
+    if s.startswith("(") and s.endswith(")"): s="-"+s[1:-1]
+    return _Decimal(s).quantize(_Decimal("0.01"))
+
+def _bank_recon_period(account_id, period):
+    obj=BankReconPeriod.query.filter_by(account_id=account_id,period=period).first()
+    if not obj:
+        obj=BankReconPeriod(account_id=account_id,period=period,prepared_by=session.get("actor_name"))
+        db.session.add(obj); db.session.flush()
+    return obj
+
+def _bank_recon_read_file(file_storage):
+    filename=secure_filename(file_storage.filename or "")
+    ext=filename.rsplit(".",1)[-1].lower() if "." in filename else ""
+    raw=file_storage.read()
+    if ext=="csv":
+        import io
+        textdata=raw.decode("utf-8-sig")
+        return list(csv.DictReader(io.StringIO(textdata)))
+    if ext=="xlsx":
+        wb=load_workbook(BytesIO(raw),read_only=True,data_only=True)
+        ws=wb.active
+        rows=list(ws.iter_rows(values_only=True))
+        if not rows: return []
+        headers=[str(v or "").strip() for v in rows[0]]
+        return [dict(zip(headers,row)) for row in rows[1:] if any(v is not None for v in row)]
+    raise ValueError("Only .xlsx and .csv files are supported.")
+
+def _bank_recon_pick(row, aliases):
+    lowered={str(k).strip().lower():v for k,v in row.items()}
+    for alias in aliases:
+        if alias.lower() in lowered: return lowered[alias.lower()]
+    return None
+
+def _bank_recon_import_rows(period, source_type, filename, rows):
+    aliases={
+      "date":["Transaction Date","Date","GL Date","Accounting Date","Posting Date"],
+      "value_date":["Value Date","Value date"],
+      "reference":["Reference Number","Reference","Transaction Number","Document Number","Receipt Number"],
+      "description":["Transaction Description","Description","Narration","Batch Name","Supplier / Customer Name"],
+      "debit":["Debit","Dr","Debit Amount"],
+      "credit":["Credit","Cr","Credit Amount"],
+      "amount":["Amount","Transaction Amount"],
+      "balance":["Running Balance","Balance","Closing Balance"],
+      "currency":["Currency"],
+    }
+    if not rows: raise ValueError("The uploaded file contains no transaction rows.")
+    batch=BankReconBatch(period_id=period.id,source_type=source_type,filename=filename,
+        uploaded_by=session.get("actor_name"),row_count=len(rows))
+    db.session.add(batch); db.session.flush()
+    count=0
+    for idx,row in enumerate(rows, start=2):
+        try:
+            d=_bank_recon_parse_date(_bank_recon_pick(row,aliases["date"]))
+            if d.strftime("%Y-%m") != period.period:
+                raise ValueError(f"Transaction date {d} is outside reconciliation month {period.period}")
+            debit=_bank_recon_money(_bank_recon_pick(row,aliases["debit"]))
+            credit=_bank_recon_money(_bank_recon_pick(row,aliases["credit"]))
+            amount_raw=_bank_recon_pick(row,aliases["amount"])
+            amount=_bank_recon_money(amount_raw) if amount_raw not in (None,"") else (credit-debit)
+            if amount==0 and debit==0 and credit==0: continue
+            ref=str(_bank_recon_pick(row,aliases["reference"]) or "").strip()
+            desc=str(_bank_recon_pick(row,aliases["description"]) or "").strip()
+            tx=BankReconTransaction(period_id=period.id,batch_id=batch.id,source_type=source_type,
+                transaction_date=d,value_date=(_bank_recon_parse_date(_bank_recon_pick(row,aliases["value_date"])) if _bank_recon_pick(row,aliases["value_date"]) else None),
+                reference=ref,normalized_reference=_bank_recon_normalize_ref(ref),description=desc,
+                debit=debit,credit=credit,amount=amount,
+                running_balance=(_bank_recon_money(_bank_recon_pick(row,aliases["balance"])) if _bank_recon_pick(row,aliases["balance"]) not in (None,"") else None),
+                currency=str(_bank_recon_pick(row,aliases["currency"]) or "TZS"))
+            db.session.add(tx); count+=1
+        except Exception as exc:
+            raise ValueError(f"Row {idx}: {exc}")
+    batch.row_count=count
+    period.status="Data Imported"
+    _bank_recon_audit(period.id,"Import",f"{source_type}: {filename}; {count} transactions")
+    return count
+
+@app.route("/bank-reconciliation")
+def bank_recon_home():
+    _bank_recon_access()
+    month=request.args.get("month") or datetime.utcnow().strftime("%Y-%m")
+    accounts=BankReconAccount.query.filter_by(active=True).order_by(BankReconAccount.account_name).all()
+    periods=BankReconPeriod.query.filter_by(period=month).all()
+    period_map={p.account_id:p for p in periods}
+    stats={"accounts":len(accounts),"reconciled":sum(1 for p in periods if p.status in ("Reconciled","Approved","Locked")),
+           "pending":sum(1 for p in periods if p.status not in ("Reconciled","Approved","Locked")),
+           "differences":sum(1 for p in periods if p.status=="Unreconciled")}
+    return render_template("bank_recon_home.html",accounts=accounts,period_map=period_map,month=month,stats=stats)
+
+@app.route("/bank-reconciliation/seed", methods=["POST"])
+def bank_recon_seed():
+    _bank_recon_admin()
+    for code,number,name,officer in BANK_RECON_SEED:
+        if not BankReconAccount.query.filter_by(account_code=code).first():
+            db.session.add(BankReconAccount(account_code=code,account_number=number,account_name=name,responsible_officer=officer))
+    db.session.commit(); flash("Bank and collection account master checked; existing accounts were preserved.","success")
+    return redirect(url_for("bank_recon_home"))
+
+@app.route("/bank-reconciliation/accounts", methods=["POST"])
+def bank_recon_account_add():
+    _bank_recon_admin()
+    code=request.form.get("account_code","").strip()
+    number=request.form.get("account_number","").strip()
+    name=request.form.get("account_name","").strip()
+    if not code or not number or not name or BankReconAccount.query.filter_by(account_code=code).first():
+        flash("Provide a unique account code, account number and account name.","danger")
+    else:
+        db.session.add(BankReconAccount(account_code=code,account_number=number,account_name=name,
+            responsible_officer=request.form.get("responsible_officer","").strip() or "Filbert",
+            gl_account_code=request.form.get("gl_account_code","").strip()))
+        db.session.commit(); flash("Account added.","success")
+    return redirect(url_for("bank_recon_home"))
+
+@app.route("/bank-reconciliation/account/<int:account_id>/period", methods=["GET","POST"])
+def bank_recon_period(account_id):
+    _bank_recon_access()
+    account=BankReconAccount.query.get_or_404(account_id)
+    month=request.values.get("month") or datetime.utcnow().strftime("%Y-%m")
+    if not re.fullmatch(r"\d{4}-(0[1-9]|1[0-2])",month): abort(400)
+    period=_bank_recon_period(account.id,month); db.session.commit()
+    if request.method=="POST":
+        if period.status in ("Approved","Locked"):
+            flash("This period is approved/locked. An Administrator must reopen it.","warning")
+            return redirect(url_for("bank_recon_period",account_id=account.id,month=month))
+        upload=request.files.get("file")
+        source=request.form.get("source_type","")
+        if source not in ("BANK","GL","CASHBOOK") or not upload or not upload.filename:
+            flash("Select a source type and upload a statement or cashbook file.","danger")
+        else:
+            try:
+                rows=_bank_recon_read_file(upload)
+                count=_bank_recon_import_rows(period,source,secure_filename(upload.filename),rows)
+                db.session.commit(); flash(f"Imported {count} transactions.","success")
+            except Exception as exc:
+                db.session.rollback(); flash(f"Import failed; no rows from this batch were committed: {exc}","danger")
+        return redirect(url_for("bank_recon_period",account_id=account.id,month=month))
+    txs=BankReconTransaction.query.filter_by(period_id=period.id).order_by(BankReconTransaction.transaction_date.desc(),BankReconTransaction.id.desc()).all()
+    exceptions=BankReconException.query.filter_by(period_id=period.id).order_by(BankReconException.created_at.desc()).all()
+    matches=BankReconMatch.query.filter_by(period_id=period.id).all()
+    bank_count=sum(1 for t in txs if t.source_type=="BANK")
+    book_count=sum(1 for t in txs if t.source_type in ("GL","CASHBOOK"))
+    return render_template("bank_recon_period.html",account=account,period=period,txs=txs,exceptions=exceptions,
+        matches=matches,bank_count=bank_count,book_count=book_count,categories=BANK_RECON_EXCEPTION_CATEGORIES)
+
+@app.route("/bank-reconciliation/period/<int:period_id>/match", methods=["POST"])
+def bank_recon_match(period_id):
+    _bank_recon_access()
+    period=BankReconPeriod.query.get_or_404(period_id)
+    if period.status in ("Approved","Locked"): abort(403)
+    tolerance=max(0,min(10,int(request.form.get("tolerance",period.date_tolerance) or 3)))
+    period.date_tolerance=tolerance
+    bank=BankReconTransaction.query.filter_by(period_id=period.id,source_type="BANK",match_status="Unmatched").all()
+    books=BankReconTransaction.query.filter(BankReconTransaction.period_id==period.id,
+        BankReconTransaction.source_type.in_(["GL","CASHBOOK"]),BankReconTransaction.match_status=="Unmatched").all()
+    used=set(); made=0
+    for b in bank:
+        candidates=[]
+        for g in books:
+            if g.id in used or abs(_Decimal(str(b.amount))-_Decimal(str(g.amount)))>_Decimal("0.01"): continue
+            delta=abs((b.transaction_date-g.transaction_date).days)
+            if b.normalized_reference and b.normalized_reference==g.normalized_reference:
+                candidates.append((0 if delta<=tolerance else 1,delta,g,"Exact reference and amount" if delta<=tolerance else "Reference and amount; date outside tolerance"))
+            elif delta==0:
+                candidates.append((2,delta,g,"Exact amount and date"))
+            elif delta<=tolerance:
+                candidates.append((3,delta,g,"Exact amount within date tolerance"))
+        candidates.sort(key=lambda x:(x[0],x[1]))
+        if candidates:
+            best=candidates[0]
+            # Any equally ranked candidate is ambiguous and remains for manual review.
+            equally=[c for c in candidates if c[:2]==best[:2]]
+            if len(equally)>1:
+                b.match_status="Pending Review"
+                continue
+            g=best[2]
+            match=BankReconMatch(period_id=period.id,method=best[3],
+                confidence="Exact Match" if best[0]==0 else ("High Confidence" if best[0] in (1,2) else "Needs Review"),
+                amount=abs(_Decimal(str(b.amount))),created_by=session.get("actor_name"))
+            db.session.add(match); db.session.flush()
+            db.session.add_all([BankReconMatchItem(match_id=match.id,transaction_id=b.id),
+                                BankReconMatchItem(match_id=match.id,transaction_id=g.id)])
+            b.match_status="Matched"; g.match_status="Matched"; used.add(g.id); made+=1
+    period.status="Pending Review" if any(t.match_status=="Pending Review" for t in bank) else "Matching in Progress"
+    _bank_recon_audit(period.id,"Automatic matching",f"{made} pairs; tolerance {tolerance} days")
+    db.session.commit(); flash(f"Created {made} automatic matches. Ambiguous candidates were left for review.","success")
+    return redirect(url_for("bank_recon_period",account_id=period.account_id,month=period.period))
+
+@app.route("/bank-reconciliation/period/<int:period_id>/exception", methods=["POST"])
+def bank_recon_exception(period_id):
+    _bank_recon_access()
+    period=BankReconPeriod.query.get_or_404(period_id)
+    if period.status in ("Approved","Locked"): abort(403)
+    tid=request.form.get("transaction_id",type=int)
+    tx=BankReconTransaction.query.filter_by(id=tid,period_id=period.id).first() if tid else None
+    category=request.form.get("category","Unidentified Transactions")
+    if category not in BANK_RECON_EXCEPTION_CATEGORIES: abort(400)
+    ex=BankReconException(period_id=period.id,transaction_id=tx.id if tx else None,category=category,
+        explanation=request.form.get("explanation",""),responsible_officer=request.form.get("responsible_officer",""),
+        expected_resolution_date=(_bank_recon_parse_date(request.form["expected_resolution_date"]) if request.form.get("expected_resolution_date") else None))
+    db.session.add(ex)
+    if tx: tx.match_status="Exception"
+    period.status="Pending Review"
+    _bank_recon_audit(period.id,"Exception created",category)
+    db.session.commit(); flash("Exception recorded.","success")
+    return redirect(url_for("bank_recon_period",account_id=period.account_id,month=period.period))
+
+@app.route("/bank-reconciliation/exception/<int:exception_id>/status", methods=["POST"])
+def bank_recon_exception_status(exception_id):
+    _bank_recon_access()
+    ex=BankReconException.query.get_or_404(exception_id)
+    if ex.status in ("Approved","Carried Forward"): abort(403)
+    status=request.form.get("status","")
+    if status not in ("Open","Under Review","Resolved","Carried Forward"): abort(400)
+    ex.status=status; _bank_recon_audit(ex.period_id,"Exception status",f"{ex.id}: {status}")
+    db.session.commit(); return redirect(url_for("bank_recon_period",account_id=BankReconPeriod.query.get(ex.period_id).account_id,month=BankReconPeriod.query.get(ex.period_id).period))
+
+@app.route("/bank-reconciliation/period/<int:period_id>/statement")
+def bank_recon_statement(period_id):
+    _bank_recon_access()
+    period=BankReconPeriod.query.get_or_404(period_id)
+    txs=BankReconTransaction.query.filter_by(period_id=period.id).all()
+    bank=[t for t in txs if t.source_type=="BANK"]
+    books=[t for t in txs if t.source_type in ("GL","CASHBOOK")]
+    bank.sort(key=lambda t:(t.transaction_date,t.id))
+    books.sort(key=lambda t:(t.transaction_date,t.id))
+    bank_closing=next((t.running_balance for t in reversed(bank) if t.running_balance is not None),None)
+    book_closing=next((t.running_balance for t in reversed(books) if t.running_balance is not None),None)
+    bank_unmatched=[t for t in bank if t.match_status!="Matched"]
+    book_unmatched=[t for t in books if t.match_status!="Matched"]
+    exceptions=BankReconException.query.filter_by(period_id=period.id).all()
+    return render_template("bank_recon_statement.html",period=period,account=BankReconAccount.query.get(period.account_id),
+        bank_closing=bank_closing,book_closing=book_closing,bank_unmatched=bank_unmatched,book_unmatched=book_unmatched,
+        exceptions=exceptions,difference=(None if bank_closing is None or book_closing is None else _Decimal(str(bank_closing))-_Decimal(str(book_closing))))
+
+@app.route("/bank-reconciliation/period/<int:period_id>/submit", methods=["POST"])
+def bank_recon_submit(period_id):
+    _bank_recon_access()
+    p=BankReconPeriod.query.get_or_404(period_id)
+    if p.status in ("Approved","Locked"): abort(403)
+    open_ex=BankReconException.query.filter(BankReconException.period_id==p.id,
+        BankReconException.status.notin_(["Resolved","Approved"])).count()
+    pending=BankReconTransaction.query.filter_by(period_id=p.id,match_status="Pending Review").count()
+    if open_ex or pending:
+        flash(f"Cannot submit: {open_ex} open exception(s) and {pending} pending match(es) require review.","danger")
+    else:
+        p.status="Pending Approval"; p.prepared_by=session.get("actor_name")
+        db.session.add(BankReconApproval(period_id=p.id,action="Submitted",actor=session.get("actor_name")))
+        _bank_recon_audit(p.id,"Submitted for approval")
+        db.session.commit(); flash("Reconciliation submitted for approval.","success")
+    return redirect(url_for("bank_recon_period",account_id=p.account_id,month=p.period))
+
+@app.route("/bank-reconciliation/period/<int:period_id>/approval", methods=["POST"])
+def bank_recon_approval(period_id):
+    _bank_recon_admin()
+    p=BankReconPeriod.query.get_or_404(period_id)
+    action=request.form.get("action")
+    if p.status!="Pending Approval" or action not in ("Approve","Return"):
+        flash("Only submitted reconciliations can be approved or returned.","warning")
+    else:
+        if action=="Approve":
+            p.status="Approved"; p.approved_by=session.get("actor_name")
+        else: p.status="Pending Review"
+        db.session.add(BankReconApproval(period_id=p.id,action=action,comments=request.form.get("comments",""),actor=session.get("actor_name")))
+        _bank_recon_audit(p.id,action,request.form.get("comments",""))
+        db.session.commit(); flash(f"Reconciliation {action.lower()}d.","success")
+    return redirect(url_for("bank_recon_period",account_id=p.account_id,month=p.period))
+
+@app.route("/bank-reconciliation/period/<int:period_id>/lock", methods=["POST"])
+def bank_recon_lock(period_id):
+    _bank_recon_admin()
+    p=BankReconPeriod.query.get_or_404(period_id)
+    if p.status!="Approved": abort(400)
+    p.status="Locked"; _bank_recon_audit(p.id,"Period locked")
+    db.session.commit(); flash("Approved reconciliation locked.","success")
+    return redirect(url_for("bank_recon_period",account_id=p.account_id,month=p.period))
+
+@app.route("/bank-reconciliation/period/<int:period_id>/export")
+def bank_recon_export(period_id):
+    _bank_recon_access()
+    p=BankReconPeriod.query.get_or_404(period_id)
+    txs=BankReconTransaction.query.filter_by(period_id=p.id).all()
+    wb=Workbook(); ws=wb.active; ws.title="Transactions"
+    ws.append(["Source","Date","Value Date","Reference","Description","Debit","Credit","Amount","Status"])
+    for t in txs: ws.append([t.source_type,t.transaction_date,t.value_date,t.reference,t.description,float(t.debit or 0),float(t.credit or 0),float(t.amount or 0),t.match_status])
+    exws=wb.create_sheet("Exceptions"); exws.append(["Category","Explanation","Responsible Officer","Expected Resolution","Status"])
+    for e in BankReconException.query.filter_by(period_id=p.id).all(): exws.append([e.category,e.explanation,e.responsible_officer,e.expected_resolution_date,e.status])
+    data=BytesIO(); wb.save(data); data.seek(0)
+    return send_file(data,mimetype="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",as_attachment=True,
+        download_name=f"Bank_Reconciliation_{p.period}_{p.id}.xlsx")
+
 
 @app.context_processor
 def inject_globals():
@@ -4982,6 +5441,16 @@ def _ensure_cettp_schema():
 
 with app.app_context():
     _ensure_cettp_schema()
+    # Seed only missing standard bank accounts; never overwrite administrator edits.
+    try:
+        for _code, _number, _name, _officer in BANK_RECON_SEED:
+            if not BankReconAccount.query.filter_by(account_code=_code).first():
+                db.session.add(BankReconAccount(account_code=_code, account_number=_number,
+                    account_name=_name, responsible_officer=_officer))
+        db.session.commit()
+    except Exception:
+        db.session.rollback()
+        logger.exception("Bank reconciliation account seed could not be completed")
     # Bootstrap the designated environment administrator without overwriting a healthy
     # active Admin password on every restart. Repair only this configured account.
     bootstrap_email = os.environ.get("CETTP_ADMIN_EMAIL", "").strip().lower()

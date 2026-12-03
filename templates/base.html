@@ -38,6 +38,7 @@
    <a class="side-link {{ 'active' if request.endpoint == 'efd_request_workplace' else '' }}" href="{{ url_for('efd_request_workplace') }}"><i class="bi bi-file-earmark-text"></i><span>EFD Requests</span></a>
    <a class="side-link {{ 'active' if request.endpoint == 'notifications' else '' }}" href="{{ url_for('notifications') }}"><i class="bi bi-bell"></i><span>Notifications</span>{% if unread_notification_count %}<span class="side-count">{{ unread_notification_count }}</span>{% endif %}</a>
    <div class="sidebar-section">TAX &amp; RECONCILIATION</div>
+   <a class="side-link {{ 'active' if request.endpoint and request.endpoint.startswith('bank_recon') else '' }}" href="{{ url_for('bank_recon_home') }}"><i class="bi bi-bank"></i><span>Bank Reconciliation</span></a>
    <a class="side-link {{ 'active' if request.endpoint == 'tax_calendar' else '' }}" href="{{ url_for('tax_calendar') }}"><i class="bi bi-calendar3"></i><span>Compliance Calendar</span></a>
    <a class="side-link {{ 'active' if request.endpoint in ['reconciliation_home','vat_reconciliation_home','vat_reconciliation_import','vat_reconciliation_delete_batch','vat_reconciliation_template','vat_reconciliation_exceptions_export'] else '' }}" href="{{ url_for('vat_reconciliation_home') }}"><i class="bi bi-calculator"></i><span>VAT Reconciliation</span></a>
    <a class="side-link {{ 'active' if request.endpoint == 'efd_compliance_home' else '' }}" href="{{ url_for('efd_compliance_home') }}"><i class="bi bi-receipt-cutoff"></i><span>EFD Compliance Check</span></a>

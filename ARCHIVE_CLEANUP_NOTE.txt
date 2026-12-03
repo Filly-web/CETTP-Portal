@@ -1,0 +1,7 @@
+CETTP V3.9.0 Lean Archive
+
+Original files: 154
+Files retained: 67
+Historical documentation files removed: 88
+
+Only superseded historical README, changelog, and old verification documents were removed to reduce the upload file count. Application source code, templates, static assets, tests, runtime/deployment configuration, environment example, and SQL migrations were retained. No application code or database migration was changed.
