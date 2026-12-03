@@ -1044,9 +1044,14 @@ def login():
             session["actor_name"] = user.full_name
             session["initiator_email"] = user.email if user.role == "initiator" else ""
             # First-login password changes are optional in this release.
+            # Honour a protected destination (for example, an EFD portal deep link).
+            # Otherwise use the single login page's explicit workspace selection.
             target = request.args.get("next", "")
             if target.startswith("/") and not target.startswith("//"):
                 return redirect(target)
+            workspace = (request.form.get("workspace") or "cettp").strip().lower()
+            if workspace == "efd":
+                return redirect(url_for("efd_portal.dashboard"))
             return redirect(url_for("initiator_dashboard" if user.role == "initiator" else "dashboard"))
         flash("Invalid email or password, or account is inactive.", "danger")
     return render_template("login.html")
