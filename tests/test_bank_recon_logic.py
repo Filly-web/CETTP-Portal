@@ -42,3 +42,61 @@ def test_header_row_detection_finds_transaction_table_headings():
 def test_header_row_detection_supports_erp_gl_headings():
     from app import _bank_recon_header_row_score
     assert _bank_recon_header_row_score(["GL Date", "Document Number", "Description", "Debit Amount", "Credit Amount"]) >= 3
+
+
+def test_br_detailed_account_analysis_gl_report_is_recognised():
+    from io import BytesIO
+    from datetime import datetime
+    from openpyxl import Workbook
+    from werkzeug.datastructures import FileStorage
+    from app import _bank_recon_read_file
+
+    wb = Workbook()
+    ws = wb.active
+    ws.title = "BR_General_Ledger_Report_New_03"
+    ws.cell(1, 1, "BR Detailed Account Analysis Report")
+    ws.cell(13, 1, "Period:")
+    ws.cell(13, 2, datetime(2026, 11, 1))
+    ws.cell(14, 1, "Opening Balance for Account 250103:")
+    ws.cell(15, 44, 1000)
+    headers = {
+        1: "GL Date", 3: "Natural Account Description", 6: "Transaction Number",
+        8: "Transaction Date", 13: "Posting Date", 15: "Document Number",
+        23: "Batch Name", 27: "Supplier/Customer Name", 30: "Transaction Source",
+        33: "Transaction", 36: "Transaction Description", 44: "Accounted Amount",
+        47: "Accounted Currency",
+    }
+    for col, value in headers.items():
+        ws.cell(16, col, value)
+    ws.cell(17, 33, "Category")
+    # Old source GL date, but posted in November: Posting Date must be used.
+    ws.cell(18, 1, datetime(2023, 6, 16))
+    ws.cell(18, 13, datetime(2026, 11, 30))
+    ws.cell(18, 6, 12345)
+    ws.cell(18, 36, "Bank transfer")
+    ws.cell(18, 44, 50)
+    ws.cell(18, 47, "TZS")
+    # GL Date is in November; use it even though Posting Date is in December.
+    ws.cell(19, 1, datetime(2026, 11, 5))
+    ws.cell(19, 13, datetime(2026, 12, 1))
+    ws.cell(19, 15, 987)
+    ws.cell(19, 36, "Bank charge")
+    ws.cell(19, 44, -30)
+    ws.cell(19, 47, "TZS")
+    ws.cell(20, 1, "Report Total")
+    ws.cell(20, 44, 20)
+    ws.cell(21, 1, "Closing Balance for Account 250103:")
+    ws.cell(21, 44, 1020)
+    stream = BytesIO()
+    wb.save(stream)
+    wb.close()
+    stream.seek(0)
+
+    rows = _bank_recon_read_file(FileStorage(stream=stream, filename="GL - SCB MAIN.xlsx"))
+    assert len(rows) == 2
+    assert rows[0]["GL Date"].strftime("%Y-%m-%d") == "2026-11-30"
+    assert rows[1]["GL Date"].strftime("%Y-%m-%d") == "2026-11-05"
+    assert rows[0]["Amount"] == -50
+    assert rows[1]["Amount"] == 30
+    assert rows.opening_balance == 1000
+    assert rows.closing_balance == 1020

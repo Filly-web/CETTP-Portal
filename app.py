@@ -5046,13 +5046,16 @@ def _bank_recon_period(account_id, period):
         db.session.add(obj); db.session.flush()
     return obj
 
-def _bank_recon_read_file(file_storage):
-    """Read original CSV/XLSX exports and locate the transaction header row.
+class _BankReconImportRows(list):
+    """Transaction rows plus optional balances extracted from an ERP report."""
+    def __init__(self, *args, opening_balance=None, closing_balance=None):
+        super().__init__(*args)
+        self.opening_balance = opening_balance
+        self.closing_balance = closing_balance
 
-    Banks and ERP systems often place account details, report titles or blank
-    rows above the actual table. Search the first 40 rows rather than assuming
-    that row one contains the column headings.
-    """
+
+def _bank_recon_read_file(file_storage):
+    """Read CSV/XLSX exports, including the BR Detailed Account Analysis GL layout."""
     filename=secure_filename(file_storage.filename or "")
     ext=filename.rsplit(".",1)[-1].lower() if "." in filename else ""
     raw=file_storage.read()
@@ -5060,16 +5063,12 @@ def _bank_recon_read_file(file_storage):
         import io
         textdata=raw.decode("utf-8-sig", errors="replace")
         sample=textdata[:8192]
-        try:
-            dialect=csv.Sniffer().sniff(sample, delimiters=",;\t|")
-        except Exception:
-            dialect=csv.excel
+        try: dialect=csv.Sniffer().sniff(sample, delimiters=",;\t|")
+        except Exception: dialect=csv.excel
         matrix=list(csv.reader(io.StringIO(textdata), dialect))
     elif ext=="xlsx":
         wb=load_workbook(BytesIO(raw),read_only=True,data_only=True)
-        # Select the sheet with the strongest transaction-table header signal.
-        matrix=[]
-        best_score=-1
+        matrix=[]; best_score=-1
         for ws in wb.worksheets:
             candidate=[list(r) for r in ws.iter_rows(max_row=40, values_only=True)]
             score=max((_bank_recon_header_row_score(r) for r in candidate), default=0)
@@ -5079,21 +5078,117 @@ def _bank_recon_read_file(file_storage):
         wb.close()
     else:
         raise ValueError("Upload an Excel (.xlsx) or CSV (.csv) export. PDF and scanned-statement recognition are not enabled in this release.")
-    if not matrix:
-        return []
+    if not matrix: return _BankReconImportRows()
+
+    # Oracle/BR Detailed Account Analysis reports use merged cells, report
+    # parameters above the table, and separate opening/closing balance rows.
+    gl_header_index=None; gl_headers=[]
+    for i,row in enumerate(matrix[:40]):
+        normalized=[_bank_recon_header_key(v) for v in row]
+        if "accountedamount" in normalized and "postingdate" in normalized and "gldate" in normalized:
+            gl_header_index=i; gl_headers=normalized; break
+    if gl_header_index is not None:
+        def col(*names):
+            return next((gl_headers.index(n) for n in names if n in gl_headers), None)
+        ix={
+            "gl_date":col("gldate"), "transaction_date":col("transactiondate"),
+            "posting_date":col("postingdate"), "transaction_number":col("transactionnumber"),
+            "document_number":col("documentnumber"), "batch_name":col("batchname"),
+            "counterparty":col("suppliercustomername"), "transaction":col("transaction"),
+            "description":col("transactiondescription"), "amount":col("accountedamount"),
+            "currency":col("accountedcurrency"),
+        }
+        def cell(row,key):
+            j=ix.get(key)
+            return row[j] if j is not None and j<len(row) else None
+        opening=closing=None; report_period=None
+        for row in matrix[:gl_header_index+1]:
+            label=str(row[0] or "").strip().lower() if row else ""
+            if label.startswith("period") and len(row)>1 and row[1] not in (None, ""):
+                try: report_period=_bank_recon_parse_date(row[1]).strftime("%Y-%m")
+                except Exception: pass
+        for row_index,row in enumerate(matrix[:gl_header_index+1]):
+            label=str(row[0] or "").lower() if row else ""
+            if "opening" in label and "balance" in label:
+                # This export places the opening-balance label and its value
+                # on two consecutive rows, with the value under Accounted Amount.
+                candidates=[row]
+                if row_index+1 < len(matrix): candidates.append(matrix[row_index+1])
+                amount_col=ix.get("amount")
+                for candidate in candidates:
+                    values=([candidate[amount_col]] if amount_col is not None and amount_col<len(candidate) else []) + list(candidate[1:])
+                    for v in values:
+                        if v not in (None, ""):
+                            try: opening=_bank_recon_money(v); break
+                            except Exception: pass
+                    if opening is not None: break
+        out=[]
+        for row in matrix[gl_header_index+1:]:
+            label=str(row[0] or "").lower() if row else ""
+            if "closing" in label and "balance" in label:
+                # Closing balance is in the Accounted Amount column in this report.
+                closing_value=cell(row,"amount")
+                if closing_value in (None, ""):
+                    for v in reversed(row):
+                        if v not in (None, ""):
+                            try: closing_value=v; break
+                            except Exception: pass
+                if closing_value not in (None, ""):
+                    try: closing=_bank_recon_money(closing_value)
+                    except Exception: pass
+                continue
+            if "report total" in label or "opening" in label or "closing" in label:
+                continue
+            # A transaction row must have a posting/effective date and a real
+            # accounted amount. This excludes secondary headers and report totals.
+            posting=cell(row,"posting_date")
+            gl_date=cell(row,"gl_date")
+            transaction_date=cell(row,"transaction_date")
+            # Prefer GL Date when it belongs to the report month. Some Oracle
+            # rows carry an old source GL Date but were posted in the report
+            # month; for those, use Posting Date so the entry is not lost.
+            tx_date=gl_date or posting or transaction_date
+            if report_period:
+                candidates=[gl_date,posting,transaction_date]
+                tx_date=next((v for v in candidates if v not in (None, "") and
+                    _bank_recon_parse_date(v).strftime("%Y-%m")==report_period), tx_date)
+            raw_amount=cell(row,"amount")
+            if tx_date in (None, "") or raw_amount in (None, ""):
+                continue
+            try:
+                parsed_date=_bank_recon_parse_date(tx_date)
+                accounted=_bank_recon_money(raw_amount)
+            except Exception:
+                continue
+            if accounted==0: continue
+            batch=cell(row,"batch_name")
+            narrative=cell(row,"description")
+            counterparty=cell(row,"counterparty")
+            txn_type=cell(row,"transaction")
+            description=" | ".join(str(v).strip() for v in (narrative,batch,counterparty,txn_type) if v not in (None, "") and str(v).strip())
+            reference=cell(row,"transaction_number") or cell(row,"document_number") or batch or ""
+            # Reconciliation convention: bank credits are positive; GL debits
+            # to the bank asset are therefore stored as negative amounts.
+            out.append({
+                "GL Date":parsed_date, "Reference":str(reference),
+                "Transaction Description":description,
+                "Amount":-accounted,
+                "Currency":cell(row,"currency") or "TZS",
+            })
+        if not out:
+            raise ValueError("The BR Detailed Account Analysis headings were recognised, but no dated non-zero Accounted Amount transaction rows were found.")
+        return _BankReconImportRows(out, opening_balance=opening, closing_balance=closing)
+
     header_index=max(range(min(len(matrix),40)), key=lambda i:_bank_recon_header_row_score(matrix[i]))
     headers=[str(v or "").strip() for v in matrix[header_index]]
     if _bank_recon_header_row_score(matrix[header_index]) < 2:
         raise ValueError("Could not confidently identify the transaction table headings. Use Assisted/Manual Mapping or check that the file contains a transaction table.")
     rows=[]
     for row in matrix[header_index+1:]:
-        if not any(v is not None and str(v).strip() for v in row):
-            continue
-        # Ignore repeated page headings and obvious report footers.
-        if _bank_recon_header_row_score(row) >= 2:
-            continue
+        if not any(v is not None and str(v).strip() for v in row): continue
+        if _bank_recon_header_row_score(row) >= 2: continue
         rows.append({headers[i] if i<len(headers) and headers[i] else f"Column {i+1}": (row[i] if i<len(row) else None) for i in range(len(headers))})
-    return rows
+    return _BankReconImportRows(rows)
 
 
 def _bank_recon_header_row_score(values):
@@ -5128,7 +5223,7 @@ def _bank_recon_import_rows(period, source_type, filename, rows):
       "description":["Transaction Description","Description","Narration","Narrative","Batch Name","Supplier / Customer Name","Details","Particulars","Transaction Details","Remarks","Transaction Particulars","Payment Details","Beneficiary","Payer","Payee","Transaction Narrative"],
       "debit":["Debit","Dr","Debit Amount","Debit (TZS)","Debit Amount (TZS)","DR Amount","Withdrawal","Withdrawals","Paid Out","Payment","Money Out"],
       "credit":["Credit","Cr","Credit Amount","Credit (TZS)","Credit Amount (TZS)","CR Amount","Deposit","Deposits","Paid In","Receipt","Money In"],
-      "amount":["Amount","Transaction Amount","Local Amount","LCY Amount","Net Amount","Value","Txn Amount","Trans Amount"],
+      "amount":["Amount","Accounted Amount","AccountedAmount","Transaction Amount","Local Amount","LCY Amount","Net Amount","Value","Txn Amount","Trans Amount"],
       "balance":["Running Balance","Balance","Closing Balance","Available Balance","Ledger Balance","Book Balance"],
       "currency":["Currency"],
     }
@@ -5227,6 +5322,11 @@ def bank_recon_period(account_id):
             try:
                 rows=_bank_recon_read_file(upload)
                 count=_bank_recon_import_rows(period,source,secure_filename(upload.filename),rows)
+                if source=="GL":
+                    if getattr(rows,"opening_balance",None) is not None and period.book_opening is None:
+                        period.book_opening=rows.opening_balance
+                    if getattr(rows,"closing_balance",None) is not None and period.book_closing is None:
+                        period.book_closing=rows.closing_balance
                 db.session.commit(); flash(f"Imported {count} transactions.","success")
             except Exception as exc:
                 db.session.rollback(); flash(f"Import failed; no rows from this batch were committed: {exc}","danger")
