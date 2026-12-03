@@ -4874,7 +4874,7 @@ def tax_vat_control_export():
 
 @app.route("/health")
 def health():
-    return jsonify(status="ok", application="CETTP Tax Compliance & Cancellation Tracking Portal", version="3.10.0-enterprise-bank-reconciliation")
+    return jsonify(status="ok", application="CETTP Tax Compliance & Cancellation Tracking Portal", version="3.12.0-intelligent-carryforward-reconciliation")
 
 
 
@@ -4939,6 +4939,8 @@ class BankReconTransaction(db.Model):
     value_date = db.Column(db.Date)
     reference = db.Column(db.String(180))
     normalized_reference = db.Column(db.String(180), index=True)
+    cheque_number = db.Column(db.String(100), index=True)
+    counterparty = db.Column(db.String(240), index=True)
     description = db.Column(db.String(1000))
     debit = db.Column(Numeric(18,2), nullable=False, default=0)
     credit = db.Column(Numeric(18,2), nullable=False, default=0)
@@ -4947,6 +4949,7 @@ class BankReconTransaction(db.Model):
     currency = db.Column(db.String(10), default="TZS")
     match_status = db.Column(db.String(30), nullable=False, default="Unmatched")
     created_at = db.Column(db.DateTime, nullable=False, default=datetime.utcnow)
+    recon_period = db.relationship("BankReconPeriod")
 
 class BankReconMatch(db.Model):
     __tablename__ = "bank_recon_matches"
@@ -5268,9 +5271,11 @@ def _bank_recon_import_rows(period, source_type, filename, rows):
             if amount==0 and debit==0 and credit==0: continue
             ref=str(_bank_recon_pick(row,aliases["reference"]) or "").strip()
             desc=str(_bank_recon_pick(row,aliases["description"]) or "").strip()
+            cheque=str(_bank_recon_pick(row,["Cheque Number","Cheque No","Cheque #","Chq No","Chq Number","Check Number","Check No"]) or "").strip()
+            counterparty=str(_bank_recon_pick(row,["Counterparty","Counter Party","Beneficiary Name","Payer Name","Payee Name","Customer Name","Supplier Name","Supplier / Customer Name","Supplier/Customer Name","Vendor Name","Party Name","Account Name"]) or "").strip()
             tx=BankReconTransaction(period_id=period.id,batch_id=batch.id,source_type=source_type,
                 transaction_date=d,value_date=(_bank_recon_parse_date(_bank_recon_pick(row,aliases["value_date"])) if _bank_recon_pick(row,aliases["value_date"]) else None),
-                reference=ref,normalized_reference=_bank_recon_normalize_ref(ref),description=desc,
+                reference=ref,normalized_reference=_bank_recon_normalize_ref(ref),cheque_number=cheque,counterparty=counterparty,description=desc,
                 debit=debit,credit=credit,amount=amount,
                 running_balance=(_bank_recon_money(_bank_recon_pick(row,aliases["balance"])) if _bank_recon_pick(row,aliases["balance"]) not in (None,"") else None),
                 currency=str(_bank_recon_pick(row,aliases["currency"]) or "TZS"))
@@ -5349,13 +5354,34 @@ def bank_recon_period(account_id):
     all_txs=BankReconTransaction.query.filter_by(period_id=period.id).order_by(BankReconTransaction.transaction_date.desc(),BankReconTransaction.id.desc()).all()
     view=(request.args.get("view") or "unmatched").lower()
     if view not in ("all","matched","unmatched"): view="unmatched"
-    filtered_txs=all_txs if view=="all" else [t for t in all_txs if (t.match_status=="Matched") == (view=="matched")]
+    filtered_txs=all_txs if view=="all" else ([t for t in all_txs if t.match_status=="Matched"] if view=="matched" else [t for t in all_txs if t.match_status not in ("Matched","Resolved")])
     exceptions_all=BankReconException.query.filter_by(period_id=period.id).order_by(BankReconException.created_at.desc()).all()
     matches=BankReconMatch.query.filter_by(period_id=period.id).all()
+    prior_period_ids=[r.id for r in BankReconPeriod.query.filter(BankReconPeriod.account_id==account.id, BankReconPeriod.period<period.period).all()]
+    prior_transactions=BankReconTransaction.query.filter(BankReconTransaction.period_id.in_(prior_period_ids)).all() if prior_period_ids else []
+    # Opening items are prior-period lines still open at start of this month, including those cleared in this month.
+    current_match_ids={m.id for m in matches}
+    current_match_tx_ids={i.transaction_id for i in BankReconMatchItem.query.filter(BankReconMatchItem.match_id.in_(current_match_ids)).all()} if current_match_ids else set()
+    resolved_audits=BankReconAuditLog.query.filter_by(period_id=period.id,action="Outstanding item resolved").all()
+    resolved_prior_ids=set()
+    for audit in resolved_audits:
+        found=re.search(r"Transaction (\d+);",audit.details or "")
+        if found: resolved_prior_ids.add(int(found.group(1)))
+    cleared_prior_ids=current_match_tx_ids | resolved_prior_ids
+    opening_items=[t for t in prior_transactions if t.match_status not in ("Matched","Resolved") or t.id in cleared_prior_ids]
+    cleared_prior=[t for t in prior_transactions if t.id in cleared_prior_ids and t.match_status in ("Matched","Resolved")]
+    carryforward_open=[t for t in prior_transactions if t.match_status not in ("Matched","Resolved")]
+    matched_groups=[]
+    for m in matches:
+        members=[BankReconTransaction.query.get(i.transaction_id) for i in BankReconMatchItem.query.filter_by(match_id=m.id).all()]
+        members=[t for t in members if t]
+        bside=sorted([t for t in members if t.source_type=="BANK"],key=lambda t:(t.transaction_date,t.id))
+        cside=sorted([t for t in members if t.source_type in ("GL","CASHBOOK")],key=lambda t:(t.transaction_date,t.id))
+        matched_groups.append({"match":m,"bank":bside,"books":cside})
     bank_count=sum(1 for t in all_txs if t.source_type=="BANK")
     book_count=sum(1 for t in all_txs if t.source_type in ("GL","CASHBOOK"))
     matched_count=sum(1 for t in all_txs if t.match_status=="Matched")
-    unmatched_count=sum(1 for t in all_txs if t.match_status!="Matched")
+    unmatched_count=sum(1 for t in all_txs if t.match_status not in ("Matched","Resolved"))
     page_size=10
     def _page_number(value):
         try: return max(1,int(value or 1))
@@ -5367,9 +5393,16 @@ def bank_recon_period(account_id):
     page_txs=filtered_txs[(tx_page-1)*page_size:tx_page*page_size]
     page_exceptions=exceptions_all[(exception_page-1)*page_size:exception_page*page_size]
     return render_template("bank_recon_period.html",account=account,period=period,txs=page_txs,all_txs=all_txs,
-        exceptions=page_exceptions,matches=matches,bank_count=bank_count,book_count=book_count,matched_count=matched_count,
+        exceptions=page_exceptions,matches=matches,matched_groups=matched_groups,carryforward_open=carryforward_open,
+        opening_outstanding=opening_items,cleared_prior=cleared_prior,
+        opening_bank_amount=sum((_Decimal(str(t.amount or 0)) for t in opening_items if t.source_type=="BANK"),_Decimal("0.00")),
+        opening_book_amount=sum((_Decimal(str(t.amount or 0)) for t in opening_items if t.source_type in ("GL","CASHBOOK")),_Decimal("0.00")),
+        cleared_bank_amount=sum((_Decimal(str(t.amount or 0)) for t in cleared_prior if t.source_type=="BANK"),_Decimal("0.00")),
+        cleared_book_amount=sum((_Decimal(str(t.amount or 0)) for t in cleared_prior if t.source_type in ("GL","CASHBOOK")),_Decimal("0.00")),
+        new_unmatched=[t for t in all_txs if t.match_status not in ("Matched","Resolved")],
+        bank_count=bank_count,book_count=book_count,matched_count=matched_count,
         unmatched_count=unmatched_count,current_view=view,categories=BANK_RECON_EXCEPTION_CATEGORIES,
-        tx_page=tx_page,tx_pages=tx_pages,tx_total=len(filtered_txs),exception_page=exception_page,
+        today_date=date.today(),tx_page=tx_page,tx_pages=tx_pages,tx_total=len(filtered_txs),exception_page=exception_page,
         exception_pages=exception_pages,exception_total=len(exceptions_all),page_size=page_size)
 
 def _bank_recon_desc_similarity(a, b):
@@ -5383,22 +5416,33 @@ def _bank_recon_desc_similarity(a, b):
     return max(seq,jaccard)
 
 def _bank_recon_candidate_score(bank_tx, book_tx, tolerance):
-    # Bank credit is positive; GL debit is negative under the stored credit-minus-debit convention.
+    """Score a bank-to-cashbook candidate using independent evidence; amount/direction is mandatory."""
     if bank_tx.currency and book_tx.currency and bank_tx.currency.upper()!=book_tx.currency.upper():
         return None
     ba=_Decimal(str(bank_tx.amount or 0)); ga=_Decimal(str(book_tx.amount or 0))
-    if abs(ba+ga)>_Decimal("0.01"): return None
+    if abs(ba+ga)>_Decimal("0.01"):
+        return None
     delta=abs((bank_tx.transaction_date-book_tx.transaction_date).days)
     ref_match=bool(bank_tx.normalized_reference and book_tx.normalized_reference and bank_tx.normalized_reference==book_tx.normalized_reference)
-    if delta>max(tolerance,7) and not ref_match: return None
-    date_score=max(0,25-(delta*25/max(1,tolerance or 1))) if delta<=tolerance else 0
+    cheque_a=_bank_recon_normalize_ref(getattr(bank_tx,"cheque_number",None))
+    cheque_b=_bank_recon_normalize_ref(getattr(book_tx,"cheque_number",None))
+    cheque_match=bool(cheque_a and cheque_b and cheque_a==cheque_b)
     desc=_bank_recon_desc_similarity(bank_tx.description,book_tx.description)
-    score=40+15+date_score+(15*desc)+(5 if ref_match else 0)
-    reasons=["Exact amount", "Opposite debit/credit direction"]
-    reasons.append("Same date" if delta==0 else f"Date difference: {delta} day(s)")
-    if desc>=0.55: reasons.append(f"Description similarity {desc:.0%}")
-    if ref_match: reasons.append("Reference also agrees")
-    return round(score,1),delta,"; ".join(reasons),ref_match
+    cp_a=(getattr(bank_tx,"counterparty",None) or "").strip().lower()
+    cp_b=(getattr(book_tx,"counterparty",None) or "").strip().lower()
+    cp_match=bool(cp_a and cp_b and _bank_recon_desc_similarity(cp_a,cp_b)>=0.80)
+    # Date may differ across posting/value dates; an exact cheque/reference can bridge a wider gap.
+    if delta>max(tolerance,7) and not (ref_match or cheque_match):
+        return None
+    date_score=max(0,20-(delta*20/max(1,tolerance or 1))) if delta<=tolerance else 0
+    desc_score=5*desc
+    score=50+date_score+(15 if ref_match else 0)+(15 if cheque_match else 0)+(10 if cp_match else 0)+desc_score
+    reasons=["Exact amount", "Opposite debit/credit direction", ("Same date" if delta==0 else f"Date difference: {delta} day(s)")]
+    if ref_match: reasons.append("Reference number agrees")
+    if cheque_match: reasons.append("Cheque number agrees")
+    if cp_match: reasons.append("Counterparty agrees")
+    if desc>=0.55: reasons.append(f"Narration similarity {desc:.0%}")
+    return round(score,1),delta,"; ".join(reasons),ref_match or cheque_match
 
 
 @app.route("/bank-reconciliation/period/<int:period_id>/balances", methods=["POST"])
@@ -5428,8 +5472,27 @@ def bank_recon_match(period_id):
     if period.status in ("Approved","Locked"): abort(403)
     tolerance=max(0,min(10,int(request.form.get("tolerance",period.date_tolerance) or 3)))
     period.date_tolerance=tolerance
-    bank=BankReconTransaction.query.filter_by(period_id=period.id,source_type="BANK",match_status="Unmatched").order_by(BankReconTransaction.transaction_date).all()
-    books=BankReconTransaction.query.filter(BankReconTransaction.period_id==period.id,
+    # Carry forward all genuinely open items from earlier periods for this account.
+    # Matching a prior-period item in this period clears its original record; it is not re-imported.
+    prior_period_rows=BankReconPeriod.query.filter(
+        BankReconPeriod.account_id==period.account_id, BankReconPeriod.period<period.period).all()
+    prior_period_ids=[r.id for r in prior_period_rows]+[period.id]
+    # Revisit prior-period machine proposals that were never confirmed. Preserve their prior decision details in the audit log.
+    prior_pending=[t for t in BankReconTransaction.query.filter(BankReconTransaction.period_id.in_(prior_period_ids),
+        BankReconTransaction.period_id!=period.id,BankReconTransaction.match_status=="Pending Review").all()]
+    pending_match_ids={i.match_id for i in BankReconMatchItem.query.filter(BankReconMatchItem.transaction_id.in_([t.id for t in prior_pending])).all()} if prior_pending else set()
+    for old_match in BankReconMatch.query.filter(BankReconMatch.id.in_(pending_match_ids),BankReconMatch.period_id!=period.id).all() if pending_match_ids else []:
+        old_items=BankReconMatchItem.query.filter_by(match_id=old_match.id).all()
+        old_tx_ids=[i.transaction_id for i in old_items]
+        _bank_recon_audit(period.id,"Prior proposal superseded",f"Prior match {old_match.id}; criteria={old_match.method}; confidence={old_match.confidence}; re-evaluated in {period.period}")
+        for old_item in old_items: db.session.delete(old_item)
+        for old_tx in BankReconTransaction.query.filter(BankReconTransaction.id.in_(old_tx_ids),BankReconTransaction.match_status=="Pending Review").all():
+            old_tx.match_status="Unmatched"
+        db.session.delete(old_match)
+    if pending_match_ids: db.session.flush()
+    bank=BankReconTransaction.query.filter(BankReconTransaction.period_id.in_(prior_period_ids),
+        BankReconTransaction.source_type=="BANK",BankReconTransaction.match_status=="Unmatched").order_by(BankReconTransaction.transaction_date).all()
+    books=BankReconTransaction.query.filter(BankReconTransaction.period_id.in_(prior_period_ids),
         BankReconTransaction.source_type.in_(["GL","CASHBOOK"]),BankReconTransaction.match_status=="Unmatched").order_by(BankReconTransaction.transaction_date).all()
     used=set(); made=0; proposed=0
     # First pass: score one-to-one candidates; references are supporting evidence only.
@@ -5489,9 +5552,10 @@ def bank_recon_match(period_id):
                 if g in remaining_books: remaining_books.remove(g)
             b.match_status="Pending Review"; proposed+=1
     period.status="Pending Review" if proposed else "Matching in Progress"
-    _bank_recon_audit(period.id,"Intelligent matching",f"{made} one-to-one proposals; {proposed} requiring review; date tolerance {tolerance} days; references treated as supporting evidence")
+    prior_matched=sum(1 for t in bank+books if t.period_id!=period.id and t.match_status=="Matched")
+    _bank_recon_audit(period.id,"Intelligent matching",f"{made} one-to-one matches/proposals; {proposed} requiring review; {prior_matched} prior-period lines cleared; date tolerance {tolerance} days; criteria: amount, direction, date, reference, cheque, narration and counterparty")
     db.session.commit()
-    flash(f"Matching completed: {made} one-to-one candidates and {proposed} items/groups requiring review. References were not mandatory; debit/credit direction was checked.","success")
+    flash(f"Matching completed: {made} one-to-one candidates and {proposed} items/groups requiring review. Open items from prior periods were included; confirmed matches are removed from outstanding schedules.","success")
     return redirect(url_for("bank_recon_period",account_id=period.account_id,month=period.period))
 
 @app.route("/bank-reconciliation/match/<int:match_id>/review", methods=["POST"])
@@ -5526,9 +5590,14 @@ def bank_recon_manual_match(period_id):
     if period.status in ("Approved","Locked"): abort(403)
     bank_id=request.form.get("bank_transaction_id",type=int)
     book_id=request.form.get("book_transaction_id",type=int)
-    bank=BankReconTransaction.query.filter_by(id=bank_id,period_id=period.id,source_type="BANK",match_status="Unmatched").first_or_404()
-    book=BankReconTransaction.query.filter(BankReconTransaction.id==book_id,BankReconTransaction.period_id==period.id,
-        BankReconTransaction.source_type.in_(["GL","CASHBOOK"]),BankReconTransaction.match_status=="Unmatched").first_or_404()
+    bank=(BankReconTransaction.query.join(BankReconPeriod,BankReconTransaction.period_id==BankReconPeriod.id)
+        .filter(BankReconTransaction.id==bank_id,BankReconPeriod.account_id==period.account_id,
+            BankReconPeriod.period<=period.period,BankReconTransaction.source_type=="BANK",
+            BankReconTransaction.match_status=="Unmatched").first_or_404())
+    book=(BankReconTransaction.query.join(BankReconPeriod,BankReconTransaction.period_id==BankReconPeriod.id)
+        .filter(BankReconTransaction.id==book_id,BankReconPeriod.account_id==period.account_id,
+            BankReconPeriod.period<=period.period,BankReconTransaction.source_type.in_(["GL","CASHBOOK"]),
+            BankReconTransaction.match_status=="Unmatched").first_or_404())
     if bank.currency!=book.currency or abs(_Decimal(str(bank.amount))+_Decimal(str(book.amount)))>_Decimal("0.01"):
         flash("Manual match rejected: amounts, currency or debit/credit direction do not agree. Resolve the difference before matching.","danger")
     else:
@@ -5540,6 +5609,28 @@ def bank_recon_manual_match(period_id):
         _bank_recon_audit(period.id,"Manual match",f"Bank transaction {bank.id} matched with GL/Cashbook transaction {book.id}")
         db.session.commit(); flash("Manual match recorded.","success")
     return redirect(url_for("bank_recon_period",account_id=period.account_id,month=period.period))
+
+@app.route("/bank-reconciliation/transaction/<int:transaction_id>/resolve", methods=["POST"])
+def bank_recon_resolve_transaction(transaction_id):
+    _bank_recon_access()
+    tx=BankReconTransaction.query.get_or_404(transaction_id)
+    original_period=BankReconPeriod.query.get_or_404(tx.period_id)
+    period_id=request.form.get("resolution_period_id",type=int) or original_period.id
+    period=BankReconPeriod.query.get_or_404(period_id)
+    if period.account_id!=original_period.account_id or period.period<original_period.period: abort(400)
+    if period.status in ("Approved","Locked") or original_period.status in ("Approved","Locked"): abort(403)
+    resolution=request.form.get("resolution","").strip()
+    explanation=request.form.get("explanation","").strip()
+    if resolution not in ("Corrected","Reversed","Settled") or not explanation:
+        flash("Select Corrected, Reversed or Settled and provide supporting explanation/reference.","danger")
+        return redirect(url_for("bank_recon_period",account_id=period.account_id,month=period.period))
+    previous=tx.match_status
+    tx.match_status="Resolved"
+    _bank_recon_audit(period.id,"Outstanding item resolved",f"Transaction {tx.id}; original period={original_period.period}; resolution={resolution}; previous status={previous}; explanation/reference={explanation}")
+    db.session.commit()
+    flash(f"Outstanding item marked {resolution.lower()} and removed from the open reconciliation schedule. The resolution remains in the audit trail.","success")
+    return redirect(url_for("bank_recon_period",account_id=period.account_id,month=period.period))
+
 
 @app.route("/bank-reconciliation/period/<int:period_id>/exception", methods=["POST"])
 def bank_recon_exception(period_id):
@@ -5580,8 +5671,8 @@ def bank_recon_statement(period_id):
     bank.sort(key=lambda t:(t.transaction_date,t.id)); books.sort(key=lambda t:(t.transaction_date,t.id))
     bank_closing=period.bank_closing if period.bank_closing is not None else next((t.running_balance for t in reversed(bank) if t.running_balance is not None),None)
     book_closing=period.book_closing if period.book_closing is not None else next((t.running_balance for t in reversed(books) if t.running_balance is not None),None)
-    bank_unmatched=[t for t in bank if t.match_status!="Matched"]
-    book_unmatched=[t for t in books if t.match_status!="Matched"]
+    bank_unmatched=[t for t in bank if t.match_status not in ("Matched","Resolved")]
+    book_unmatched=[t for t in books if t.match_status not in ("Matched","Resolved")]
     bank_only_net=sum((_Decimal(str(t.amount or 0)) for t in bank_unmatched),_Decimal("0.00"))
     book_only_net=sum((_Decimal(str(t.amount or 0)) for t in book_unmatched),_Decimal("0.00"))
     adjusted_bank=(None if bank_closing is None else _Decimal(str(bank_closing))-book_only_net)
@@ -5589,10 +5680,45 @@ def bank_recon_statement(period_id):
     difference=(None if adjusted_bank is None or adjusted_books is None else adjusted_bank-adjusted_books)
     matched_bank_total=sum((abs(_Decimal(str(t.amount or 0))) for t in bank if t.match_status=="Matched"),_Decimal("0.00"))
     exceptions=BankReconException.query.filter_by(period_id=period.id).all()
+    prior_ids=[r.id for r in BankReconPeriod.query.filter(BankReconPeriod.account_id==period.account_id,BankReconPeriod.period<period.period).all()]
+    prior_txs=BankReconTransaction.query.filter(BankReconTransaction.period_id.in_(prior_ids)).all() if prior_ids else []
+    current_match_ids={m.id for m in BankReconMatch.query.filter_by(period_id=period.id).all()}
+    cleared_ids={i.transaction_id for i in BankReconMatchItem.query.filter(BankReconMatchItem.match_id.in_(current_match_ids)).all()} if current_match_ids else set()
+    resolved_audits=BankReconAuditLog.query.filter_by(period_id=period.id,action="Outstanding item resolved").all()
+    for audit in resolved_audits:
+        found=re.search(r"Transaction (\d+);",audit.details or "")
+        if found: cleared_ids.add(int(found.group(1)))
+    opening_items=[t for t in prior_txs if t.match_status not in ("Matched","Resolved") or t.id in cleared_ids]
+    cleared_prior=[t for t in prior_txs if t.id in cleared_ids and t.match_status in ("Matched","Resolved")]
+    carry_open=[t for t in prior_txs if t.match_status not in ("Matched","Resolved")]
+    bank_unmatched += [t for t in carry_open if t.source_type=="BANK"]
+    book_unmatched += [t for t in carry_open if t.source_type in ("GL","CASHBOOK")]
+    bank_only_net=sum((_Decimal(str(t.amount or 0)) for t in bank_unmatched),_Decimal("0.00"))
+    book_only_net=sum((_Decimal(str(t.amount or 0)) for t in book_unmatched),_Decimal("0.00"))
+    adjusted_bank=(None if bank_closing is None else _Decimal(str(bank_closing))-book_only_net)
+    adjusted_books=(None if book_closing is None else _Decimal(str(book_closing))+bank_only_net)
+    difference=(None if adjusted_bank is None or adjusted_books is None else adjusted_bank-adjusted_books)
+    outstanding_all=carry_open+[t for t in txs if t.match_status not in ("Matched","Resolved")]
+    aging_buckets={"0–30 days":0,"31–60 days":0,"61–90 days":0,"Over 90 days":0}
+    today=datetime.utcnow().date()
+    for t in outstanding_all:
+        age=max(0,(today-t.transaction_date).days)
+        aging_buckets["0–30 days" if age<=30 else "31–60 days" if age<=60 else "61–90 days" if age<=90 else "Over 90 days"]+=1
     return render_template("bank_recon_statement.html",period=period,account=BankReconAccount.query.get(period.account_id),
         bank_closing=bank_closing,book_closing=book_closing,bank_unmatched=bank_unmatched,book_unmatched=book_unmatched,
         exceptions=exceptions,difference=difference,adjusted_bank=adjusted_bank,adjusted_books=adjusted_books,
-        bank_only_net=bank_only_net,book_only_net=book_only_net,matched_bank_total=matched_bank_total)
+        bank_only_net=bank_only_net,book_only_net=book_only_net,matched_bank_total=matched_bank_total,
+        opening_items=opening_items,cleared_prior=cleared_prior,carry_open=carry_open,
+        opening_bank_amount=sum((_Decimal(str(t.amount or 0)) for t in opening_items if t.source_type=="BANK"),_Decimal("0.00")),
+        opening_book_amount=sum((_Decimal(str(t.amount or 0)) for t in opening_items if t.source_type in ("GL","CASHBOOK")),_Decimal("0.00")),
+        cleared_bank_amount=sum((_Decimal(str(t.amount or 0)) for t in cleared_prior if t.source_type=="BANK"),_Decimal("0.00")),
+        cleared_book_amount=sum((_Decimal(str(t.amount or 0)) for t in cleared_prior if t.source_type in ("GL","CASHBOOK")),_Decimal("0.00")),
+        new_unmatched=[t for t in txs if t.match_status not in ("Matched","Resolved")],outstanding_all=outstanding_all,
+        closing_bank_amount=sum((_Decimal(str(t.amount or 0)) for t in outstanding_all if t.source_type=="BANK"),_Decimal("0.00")),
+        closing_book_amount=sum((_Decimal(str(t.amount or 0)) for t in outstanding_all if t.source_type in ("GL","CASHBOOK")),_Decimal("0.00")),
+        new_bank_amount=sum((_Decimal(str(t.amount or 0)) for t in txs if t.match_status not in ("Matched","Resolved") and t.source_type=="BANK"),_Decimal("0.00")),
+        new_book_amount=sum((_Decimal(str(t.amount or 0)) for t in txs if t.match_status not in ("Matched","Resolved") and t.source_type in ("GL","CASHBOOK")),_Decimal("0.00")),
+        aging_buckets=aging_buckets,today_date=date.today())
 
 @app.route("/bank-reconciliation/period/<int:period_id>/submit", methods=["POST"])
 def bank_recon_submit(period_id):
@@ -5700,8 +5826,8 @@ def bank_recon_export(period_id):
     books=[t for t in txs if t.source_type in ("GL","CASHBOOK")]
     bank_closing=p.bank_closing if p.bank_closing is not None else next((t.running_balance for t in reversed(bank) if t.running_balance is not None),None)
     book_closing=p.book_closing if p.book_closing is not None else next((t.running_balance for t in reversed(books) if t.running_balance is not None),None)
-    bank_unmatched=[t for t in bank if t.match_status!="Matched"]
-    book_unmatched=[t for t in books if t.match_status!="Matched"]
+    bank_unmatched=[t for t in bank if t.match_status not in ("Matched","Resolved")]
+    book_unmatched=[t for t in books if t.match_status not in ("Matched","Resolved")]
     bank_only_net=sum((_Decimal(str(t.amount or 0)) for t in bank_unmatched),_Decimal("0.00"))
     book_only_net=sum((_Decimal(str(t.amount or 0)) for t in book_unmatched),_Decimal("0.00"))
     adjusted_bank=None if bank_closing is None else _Decimal(str(bank_closing))-book_only_net
@@ -5720,8 +5846,61 @@ def bank_recon_export(period_id):
     ws.append([]); ws.append(["Bank opening balance",float(p.bank_opening) if p.bank_opening is not None else ""])
     ws.append(["GL opening balance",float(p.book_opening) if p.book_opening is not None else ""])
     ws.append(["Matched transaction lines",sum(1 for t in txs if t.match_status=="Matched")])
-    ws.append(["Unmatched / pending / exception lines",sum(1 for t in txs if t.match_status!="Matched")])
+    ws.append(["Unmatched / pending / exception lines",sum(1 for t in txs if t.match_status not in ("Matched","Resolved"))])
+    prior_periods=BankReconPeriod.query.filter(BankReconPeriod.account_id==p.account_id,BankReconPeriod.period<p.period).all()
+    prior_ids=[x.id for x in prior_periods]
+    prior_lines=BankReconTransaction.query.filter(BankReconTransaction.period_id.in_(prior_ids)).all() if prior_ids else []
+    current_mid_ids={m.id for m in BankReconMatch.query.filter_by(period_id=p.id).all()}
+    cleared_ids={i.transaction_id for i in BankReconMatchItem.query.filter(BankReconMatchItem.match_id.in_(current_mid_ids)).all()} if current_mid_ids else set()
+    resolved_audits=BankReconAuditLog.query.filter_by(period_id=p.id,action="Outstanding item resolved").all()
+    for audit in resolved_audits:
+        found=re.search(r"Transaction (\d+);",audit.details or "")
+        if found: cleared_ids.add(int(found.group(1)))
+    opening_lines=[t for t in prior_lines if t.match_status not in ("Matched","Resolved") or t.id in cleared_ids]
+    cleared_lines=[t for t in prior_lines if t.id in cleared_ids and t.match_status in ("Matched","Resolved")]
+    closing_lines=[t for t in prior_lines if t.match_status not in ("Matched","Resolved")]+[t for t in txs if t.match_status not in ("Matched","Resolved")]
+    ws.append(["Opening outstanding items (prior periods)",len(opening_lines)])
+    ws.append(["Opening outstanding – Bank signed amount",float(sum((_Decimal(str(t.amount or 0)) for t in opening_lines if t.source_type=="BANK"),_Decimal("0.00")))])
+    ws.append(["Opening outstanding – Cashbook/GL signed amount",float(sum((_Decimal(str(t.amount or 0)) for t in opening_lines if t.source_type in ("GL","CASHBOOK")),_Decimal("0.00")))])
+    ws.append(["Prior-period items cleared this period",len(cleared_lines)])
+    ws.append(["Cleared – Bank signed amount",float(sum((_Decimal(str(t.amount or 0)) for t in cleared_lines if t.source_type=="BANK"),_Decimal("0.00")))])
+    ws.append(["Cleared – Cashbook/GL signed amount",float(sum((_Decimal(str(t.amount or 0)) for t in cleared_lines if t.source_type in ("GL","CASHBOOK")),_Decimal("0.00")))])
+    new_lines=[t for t in txs if t.match_status not in ("Matched","Resolved")]
+    ws.append(["New unreconciled items identified this period",len(new_lines)])
+    ws.append(["New unreconciled – Bank signed amount",float(sum((_Decimal(str(t.amount or 0)) for t in new_lines if t.source_type=="BANK"),_Decimal("0.00")))])
+    ws.append(["New unreconciled – Cashbook/GL signed amount",float(sum((_Decimal(str(t.amount or 0)) for t in new_lines if t.source_type in ("GL","CASHBOOK")),_Decimal("0.00")))])
+    ws.append(["Closing outstanding items",len(closing_lines)])
+    ws.append(["Closing outstanding – Bank signed amount",float(sum((_Decimal(str(t.amount or 0)) for t in closing_lines if t.source_type=="BANK"),_Decimal("0.00")))])
+    ws.append(["Closing outstanding – Cashbook/GL signed amount",float(sum((_Decimal(str(t.amount or 0)) for t in closing_lines if t.source_type in ("GL","CASHBOOK")),_Decimal("0.00")))])
     ws.freeze_panes="A8"; ws.column_dimensions['A'].width=58; ws.column_dimensions['B'].width=28
+
+    # Dedicated confirmed matched report: bank lines are listed first, followed by the related Cashbook/GL lines.
+    matched_ws=wb.create_sheet("Matched Transactions")
+    matched_ws.append(["Match ID","Line Order","Transaction ID","Source","Transaction Date","Reference","Cheque No.","Narration","Counterparty","Debit","Credit","Signed Amount","Matching Criteria Applied","Confidence","Matching Date","Status"])
+    for m in BankReconMatch.query.filter_by(period_id=p.id).order_by(BankReconMatch.created_at).all():
+        members=[BankReconTransaction.query.get(i.transaction_id) for i in BankReconMatchItem.query.filter_by(match_id=m.id).all()]
+        members=[t for t in members if t]
+        bs=sorted([t for t in members if t.source_type=="BANK"],key=lambda t:(t.transaction_date,t.id))
+        cs=sorted([t for t in members if t.source_type in ("GL","CASHBOOK")],key=lambda t:(t.transaction_date,t.id))
+        match_status="Matched" if members and all(x.match_status=="Matched" for x in members) else "Pending Review"
+        for t in bs+cs:
+            matched_ws.append([m.id,"1 - Bank first" if t.source_type=="BANK" else "2 - Cashbook / GL",t.id,t.source_type,
+                t.transaction_date,t.reference,t.cheque_number,t.description,t.counterparty,float(t.debit or 0),
+                float(t.credit or 0),float(t.amount or 0),m.method,m.confidence,m.created_at,match_status])
+    matched_ws.freeze_panes="A2"; matched_ws.auto_filter.ref=matched_ws.dimensions
+    for col,width in {"A":12,"B":22,"C":14,"D":16,"E":16,"F":22,"G":18,"H":52,"I":28,"J":16,"K":16,"L":18,"M":62,"N":22,"O":22,"P":20}.items(): matched_ws.column_dimensions[col].width=width
+
+    # Outstanding schedule includes carried-forward items from earlier months, not only current-period imports.
+    outstanding_ws=wb.create_sheet("Outstanding Aging")
+    outstanding_ws.append(["Original Period","Source","Transaction Date","Age (Days)","Aging Bucket","Reference","Cheque No.","Narration","Counterparty","Debit","Credit","Signed Amount","Status"])
+    prior_periods=BankReconPeriod.query.filter(BankReconPeriod.account_id==p.account_id,BankReconPeriod.period<=p.period).all()
+    prior_ids=[x.id for x in prior_periods]
+    open_lines=BankReconTransaction.query.filter(BankReconTransaction.period_id.in_(prior_ids),BankReconTransaction.match_status.notin_(["Matched","Resolved"])).order_by(BankReconTransaction.transaction_date).all()
+    today=datetime.utcnow().date()
+    for t in open_lines:
+        age=max(0,(today-t.transaction_date).days); bucket="0–30 days" if age<=30 else "31–60 days" if age<=60 else "61–90 days" if age<=90 else "Over 90 days"
+        tp=BankReconPeriod.query.get(t.period_id)
+        outstanding_ws.append([tp.period if tp else "",t.source_type,t.transaction_date,age,bucket,t.reference,t.cheque_number,t.description,t.counterparty,float(t.debit or 0),float(t.credit or 0),float(t.amount or 0),t.match_status])
 
     # Explicitly identify reviewed bank charges / VAT items included as reconciling items.
     included_exceptions=[e for e in exceptions if e.status=="Included in Reconciliation"]
@@ -5791,8 +5970,26 @@ def bank_recon_export(period_id):
         for t in rows: sh.append([t.source_type,t.transaction_date,t.value_date,t.reference,t.description,float(t.debit or 0),float(t.credit or 0),float(t.amount or 0),t.currency,t.match_status])
         sh.freeze_panes="A2"; sh.auto_filter.ref=sh.dimensions
         for col,width in {'A':14,'B':14,'C':14,'D':22,'E':55,'F':16,'G':16,'H':18,'I':12,'J':18}.items(): sh.column_dimensions[col].width=width
-    transaction_sheet("Matched Transactions",[t for t in txs if t.match_status=="Matched"])
-    transaction_sheet("Unmatched Transactions",[t for t in txs if t.match_status!="Matched"])
+    transaction_sheet("Unmatched Transactions",BankReconTransaction.query.filter(BankReconTransaction.period_id.in_(prior_ids),BankReconTransaction.match_status.notin_(["Matched","Resolved"])).order_by(BankReconTransaction.transaction_date).all())
+
+    bank_ex=wb.create_sheet("Bank Exceptions")
+    bank_ex.append(["Original Period","Date","Reference","Cheque No.","Narration","Counterparty","Debit","Credit","Amount","Status"])
+    for t in open_lines:
+        if t.source_type=="BANK":
+            tp=BankReconPeriod.query.get(t.period_id)
+            bank_ex.append([tp.period if tp else "",t.transaction_date,t.reference,t.cheque_number,t.description,t.counterparty,float(t.debit or 0),float(t.credit or 0),float(t.amount or 0),t.match_status])
+    book_ex=wb.create_sheet("Cashbook Exceptions")
+    book_ex.append(["Original Period","Source","Date","Reference","Cheque No.","Narration","Counterparty","Debit","Credit","Amount","Status"])
+    for t in open_lines:
+        if t.source_type in ("GL","CASHBOOK"):
+            tp=BankReconPeriod.query.get(t.period_id)
+            book_ex.append([tp.period if tp else "",t.source_type,t.transaction_date,t.reference,t.cheque_number,t.description,t.counterparty,float(t.debit or 0),float(t.credit or 0),float(t.amount or 0),t.match_status])
+    audit_ws=wb.create_sheet("Matching Audit Trail")
+    audit_ws.append(["Audit Date","Action","Actor","Details"])
+    for a in BankReconAuditLog.query.filter_by(period_id=p.id).order_by(BankReconAuditLog.created_at).all():
+        audit_ws.append([a.created_at,a.action,a.actor,a.details])
+    for sh in (bank_ex,book_ex,audit_ws):
+        sh.freeze_panes="A2"; sh.auto_filter.ref=sh.dimensions
 
     exws=wb.create_sheet("Exceptions"); exws.append(["Category","Explanation","Responsible Officer","Expected Resolution","Status"])
     for e in exceptions: exws.append([e.category,e.explanation,e.responsible_officer,e.expected_resolution_date,e.status])
@@ -5947,6 +6144,14 @@ def _ensure_cettp_schema():
                 "Refusing automatic table creation; verify DATABASE_URL before deployment."
             )
         db.create_all()  # SQLAlchemy checkfirst creates missing tables only.
+        # Additive reconciliation metadata migration; never drops or rewrites existing rows.
+        if "bank_recon_transactions" in set(inspect(db.engine).get_table_names()):
+            cols={c["name"] for c in inspect(db.engine).get_columns("bank_recon_transactions")}
+            with db.engine.begin() as conn:
+                if "cheque_number" not in cols:
+                    conn.execute(text("ALTER TABLE bank_recon_transactions ADD COLUMN cheque_number VARCHAR(100)"))
+                if "counterparty" not in cols:
+                    conn.execute(text("ALTER TABLE bank_recon_transactions ADD COLUMN counterparty VARCHAR(240)"))
         after = set(inspect(db.engine).get_table_names())
         created = sorted(after - before)
         if created:
