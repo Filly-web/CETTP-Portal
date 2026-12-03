@@ -4859,7 +4859,7 @@ def tax_vat_control_export():
 
 @app.route("/health")
 def health():
-    return jsonify(status="ok", application="CETTP Tax Compliance & Cancellation Tracking Portal", version="3.9.0-unified-login-bank-reconciliation")
+    return jsonify(status="ok", application="CETTP Tax Compliance & Cancellation Tracking Portal", version="3.10.0-enterprise-bank-reconciliation")
 
 
 
@@ -5013,14 +5013,24 @@ def _bank_recon_normalize_ref(value):
     return re.sub(r"[^A-Z0-9]", "", (value or "").strip().upper())
 
 def _bank_recon_parse_date(value):
+    """Accept native Excel dates, Excel serials and common bank/ERP date strings."""
     if isinstance(value, datetime): return value.date()
     if isinstance(value, _date): return value
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        # Excel's 1900 date system; reject implausible serials.
+        if 1 <= float(value) <= 100000:
+            from openpyxl.utils.datetime import from_excel
+            converted = from_excel(value)
+            return converted.date() if isinstance(converted, datetime) else converted
     if value is None or str(value).strip()=="": raise ValueError("Transaction date is required")
     s=str(value).strip()
-    for fmt in ("%Y-%m-%d","%d/%m/%Y","%d-%m-%Y","%m/%d/%Y","%d.%m.%Y"):
-        try: return datetime.strptime(s[:10],fmt).date()
+    formats=("%Y-%m-%d","%d/%m/%Y","%d-%m-%Y","%m/%d/%Y","%d.%m.%Y",
+             "%d-%b-%y","%d-%b-%Y","%d %b %Y","%d %B %Y","%Y/%m/%d",
+             "%d.%m.%y","%Y%m%d","%d-%m-%y")
+    for fmt in formats:
+        try: return datetime.strptime(s,fmt).date()
         except ValueError: pass
-    try: return datetime.fromisoformat(s).date()
+    try: return datetime.fromisoformat(s.replace("Z","+00:00")).date()
     except Exception: raise ValueError(f"Invalid date: {s}")
 
 def _bank_recon_money(value):
@@ -5037,38 +5047,89 @@ def _bank_recon_period(account_id, period):
     return obj
 
 def _bank_recon_read_file(file_storage):
+    """Read original CSV/XLSX exports and locate the transaction header row.
+
+    Banks and ERP systems often place account details, report titles or blank
+    rows above the actual table. Search the first 40 rows rather than assuming
+    that row one contains the column headings.
+    """
     filename=secure_filename(file_storage.filename or "")
     ext=filename.rsplit(".",1)[-1].lower() if "." in filename else ""
     raw=file_storage.read()
     if ext=="csv":
         import io
-        textdata=raw.decode("utf-8-sig")
-        return list(csv.DictReader(io.StringIO(textdata)))
-    if ext=="xlsx":
+        textdata=raw.decode("utf-8-sig", errors="replace")
+        sample=textdata[:8192]
+        try:
+            dialect=csv.Sniffer().sniff(sample, delimiters=",;\t|")
+        except Exception:
+            dialect=csv.excel
+        matrix=list(csv.reader(io.StringIO(textdata), dialect))
+    elif ext=="xlsx":
         wb=load_workbook(BytesIO(raw),read_only=True,data_only=True)
-        ws=wb.active
-        rows=list(ws.iter_rows(values_only=True))
-        if not rows: return []
-        headers=[str(v or "").strip() for v in rows[0]]
-        return [dict(zip(headers,row)) for row in rows[1:] if any(v is not None for v in row)]
-    raise ValueError("Only .xlsx and .csv files are supported.")
+        # Select the sheet with the strongest transaction-table header signal.
+        matrix=[]
+        best_score=-1
+        for ws in wb.worksheets:
+            candidate=[list(r) for r in ws.iter_rows(max_row=40, values_only=True)]
+            score=max((_bank_recon_header_row_score(r) for r in candidate), default=0)
+            if score>best_score:
+                best_score=score
+                matrix=[list(r) for r in ws.iter_rows(values_only=True)]
+        wb.close()
+    else:
+        raise ValueError("Upload an Excel (.xlsx) or CSV (.csv) export. PDF and scanned-statement recognition are not enabled in this release.")
+    if not matrix:
+        return []
+    header_index=max(range(min(len(matrix),40)), key=lambda i:_bank_recon_header_row_score(matrix[i]))
+    headers=[str(v or "").strip() for v in matrix[header_index]]
+    if _bank_recon_header_row_score(matrix[header_index]) < 2:
+        raise ValueError("Could not confidently identify the transaction table headings. Use Assisted/Manual Mapping or check that the file contains a transaction table.")
+    rows=[]
+    for row in matrix[header_index+1:]:
+        if not any(v is not None and str(v).strip() for v in row):
+            continue
+        # Ignore repeated page headings and obvious report footers.
+        if _bank_recon_header_row_score(row) >= 2:
+            continue
+        rows.append({headers[i] if i<len(headers) and headers[i] else f"Column {i+1}": (row[i] if i<len(row) else None) for i in range(len(headers))})
+    return rows
+
+
+def _bank_recon_header_row_score(values):
+    text=" ".join(_bank_recon_header_key(v) for v in values if v is not None)
+    groups=(
+        ("date",("date","postingdate","transactiondate","valuedate","documentdate")),
+        ("amount",("amount","debit","credit","withdrawal","deposit","paidin","paidout")),
+        ("narrative",("description","narration","particulars","details","remarks","transaction")),
+        ("reference",("reference","refno","documentno","voucherno","transactionid")),
+        ("balance",("balance","runningbalance","closingbalance")),
+    )
+    score=0
+    for _, aliases in groups:
+        if any(a in text for a in aliases): score+=1
+    return score
+
+def _bank_recon_header_key(value):
+    return re.sub(r"[^a-z0-9]", "", str(value or "").strip().lower())
 
 def _bank_recon_pick(row, aliases):
-    lowered={str(k).strip().lower():v for k,v in row.items()}
+    lowered={_bank_recon_header_key(k):v for k,v in row.items()}
     for alias in aliases:
-        if alias.lower() in lowered: return lowered[alias.lower()]
+        key=_bank_recon_header_key(alias)
+        if key in lowered: return lowered[key]
     return None
 
 def _bank_recon_import_rows(period, source_type, filename, rows):
     aliases={
-      "date":["Transaction Date","Date","GL Date","Accounting Date","Posting Date"],
-      "value_date":["Value Date","Value date"],
-      "reference":["Reference Number","Reference","Transaction Number","Document Number","Receipt Number"],
-      "description":["Transaction Description","Description","Narration","Batch Name","Supplier / Customer Name"],
-      "debit":["Debit","Dr","Debit Amount"],
-      "credit":["Credit","Cr","Credit Amount"],
-      "amount":["Amount","Transaction Amount"],
-      "balance":["Running Balance","Balance","Closing Balance"],
+      "date":["Transaction Date","Date","GL Date","Accounting Date","Posting Date","Document Date","Journal Date","Effective Date","TransactionDate","PostingDate","Trans Date","Trans Dt","Txn Date","Value Dt","Entry Date","Created Date"],
+      "value_date":["Value Date","Value date","ValueDate"],
+      "reference":["Reference Number","Reference","Transaction Number","Document Number","Receipt Number","Voucher Number","Journal Number","Transaction ID","Bank Reference","Bank Ref","Ref No","Ref","Cheque No","Chq No","Batch Reference","External Reference"],
+      "description":["Transaction Description","Description","Narration","Narrative","Batch Name","Supplier / Customer Name","Details","Particulars","Transaction Details","Remarks","Transaction Particulars","Payment Details","Beneficiary","Payer","Payee","Transaction Narrative"],
+      "debit":["Debit","Dr","Debit Amount","Debit (TZS)","Debit Amount (TZS)","DR Amount","Withdrawal","Withdrawals","Paid Out","Payment","Money Out"],
+      "credit":["Credit","Cr","Credit Amount","Credit (TZS)","Credit Amount (TZS)","CR Amount","Deposit","Deposits","Paid In","Receipt","Money In"],
+      "amount":["Amount","Transaction Amount","Local Amount","LCY Amount","Net Amount","Value","Txn Amount","Trans Amount"],
+      "balance":["Running Balance","Balance","Closing Balance","Available Balance","Ledger Balance","Book Balance"],
       "currency":["Currency"],
     }
     if not rows: raise ValueError("The uploaded file contains no transaction rows.")
@@ -5085,6 +5146,15 @@ def _bank_recon_import_rows(period, source_type, filename, rows):
             credit=_bank_recon_money(_bank_recon_pick(row,aliases["credit"]))
             amount_raw=_bank_recon_pick(row,aliases["amount"])
             amount=_bank_recon_money(amount_raw) if amount_raw not in (None,"") else (credit-debit)
+            # Some ERP exports provide one signed amount plus a Dr/Cr indicator.
+            indicator=str(_bank_recon_pick(row,["Dr/Cr","Debit/Credit","D/C","Transaction Type","Entry Type","Indicator","DC Indicator"]) or "").strip().lower()
+            if amount_raw not in (None,"") and debit==0 and credit==0 and indicator:
+                if indicator in ("dr","debit","d","withdrawal","payment"):
+                    amount=-abs(amount)
+                    debit=abs(_bank_recon_money(amount_raw))
+                elif indicator in ("cr","credit","c","deposit","receipt"):
+                    amount=abs(amount)
+                    credit=abs(_bank_recon_money(amount_raw))
             if amount==0 and debit==0 and credit==0: continue
             ref=str(_bank_recon_pick(row,aliases["reference"]) or "").strip()
             desc=str(_bank_recon_pick(row,aliases["description"]) or "").strip()
@@ -5169,6 +5239,55 @@ def bank_recon_period(account_id):
     return render_template("bank_recon_period.html",account=account,period=period,txs=txs,exceptions=exceptions,
         matches=matches,bank_count=bank_count,book_count=book_count,categories=BANK_RECON_EXCEPTION_CATEGORIES)
 
+def _bank_recon_desc_similarity(a, b):
+    aa=re.sub(r"[^a-z0-9 ]", " ", (a or "").lower())
+    bb=re.sub(r"[^a-z0-9 ]", " ", (b or "").lower())
+    aa=" ".join(aa.split()); bb=" ".join(bb.split())
+    if not aa or not bb: return 0.0
+    seq=SequenceMatcher(None,aa,bb).ratio()
+    ta=set(aa.split()); tb=set(bb.split())
+    jaccard=len(ta & tb)/max(1,len(ta | tb))
+    return max(seq,jaccard)
+
+def _bank_recon_candidate_score(bank_tx, book_tx, tolerance):
+    # Bank credit is positive; GL debit is negative under the stored credit-minus-debit convention.
+    if bank_tx.currency and book_tx.currency and bank_tx.currency.upper()!=book_tx.currency.upper():
+        return None
+    ba=_Decimal(str(bank_tx.amount or 0)); ga=_Decimal(str(book_tx.amount or 0))
+    if abs(ba+ga)>_Decimal("0.01"): return None
+    delta=abs((bank_tx.transaction_date-book_tx.transaction_date).days)
+    ref_match=bool(bank_tx.normalized_reference and book_tx.normalized_reference and bank_tx.normalized_reference==book_tx.normalized_reference)
+    if delta>max(tolerance,7) and not ref_match: return None
+    date_score=max(0,25-(delta*25/max(1,tolerance or 1))) if delta<=tolerance else 0
+    desc=_bank_recon_desc_similarity(bank_tx.description,book_tx.description)
+    score=40+15+date_score+(15*desc)+(5 if ref_match else 0)
+    reasons=["Exact amount", "Opposite debit/credit direction"]
+    reasons.append("Same date" if delta==0 else f"Date difference: {delta} day(s)")
+    if desc>=0.55: reasons.append(f"Description similarity {desc:.0%}")
+    if ref_match: reasons.append("Reference also agrees")
+    return round(score,1),delta,"; ".join(reasons),ref_match
+
+
+@app.route("/bank-reconciliation/period/<int:period_id>/balances", methods=["POST"])
+def bank_recon_balances(period_id):
+    _bank_recon_access()
+    period=BankReconPeriod.query.get_or_404(period_id)
+    if period.status in ("Approved","Locked"): abort(403)
+    try:
+        def optional_money(key):
+            value=request.form.get(key," ").strip()
+            return _bank_recon_money(value) if value else None
+        period.bank_opening=optional_money("bank_opening")
+        period.book_opening=optional_money("book_opening")
+        period.bank_closing=optional_money("bank_closing")
+        period.book_closing=optional_money("book_closing")
+        period.status="Data Imported" if period.status=="Not Started" else period.status
+        _bank_recon_audit(period.id,"Balance setup", "Opening and closing balances updated")
+        db.session.commit(); flash("Opening and closing balances saved.","success")
+    except Exception as exc:
+        db.session.rollback(); flash(f"Invalid balance: {exc}","danger")
+    return redirect(url_for("bank_recon_period",account_id=period.account_id,month=period.period))
+
 @app.route("/bank-reconciliation/period/<int:period_id>/match", methods=["POST"])
 def bank_recon_match(period_id):
     _bank_recon_access()
@@ -5176,40 +5295,117 @@ def bank_recon_match(period_id):
     if period.status in ("Approved","Locked"): abort(403)
     tolerance=max(0,min(10,int(request.form.get("tolerance",period.date_tolerance) or 3)))
     period.date_tolerance=tolerance
-    bank=BankReconTransaction.query.filter_by(period_id=period.id,source_type="BANK",match_status="Unmatched").all()
+    bank=BankReconTransaction.query.filter_by(period_id=period.id,source_type="BANK",match_status="Unmatched").order_by(BankReconTransaction.transaction_date).all()
     books=BankReconTransaction.query.filter(BankReconTransaction.period_id==period.id,
-        BankReconTransaction.source_type.in_(["GL","CASHBOOK"]),BankReconTransaction.match_status=="Unmatched").all()
-    used=set(); made=0
+        BankReconTransaction.source_type.in_(["GL","CASHBOOK"]),BankReconTransaction.match_status=="Unmatched").order_by(BankReconTransaction.transaction_date).all()
+    used=set(); made=0; proposed=0
+    # First pass: score one-to-one candidates; references are supporting evidence only.
     for b in bank:
         candidates=[]
         for g in books:
-            if g.id in used or abs(_Decimal(str(b.amount))-_Decimal(str(g.amount)))>_Decimal("0.01"): continue
-            delta=abs((b.transaction_date-g.transaction_date).days)
-            if b.normalized_reference and b.normalized_reference==g.normalized_reference:
-                candidates.append((0 if delta<=tolerance else 1,delta,g,"Exact reference and amount" if delta<=tolerance else "Reference and amount; date outside tolerance"))
-            elif delta==0:
-                candidates.append((2,delta,g,"Exact amount and date"))
-            elif delta<=tolerance:
-                candidates.append((3,delta,g,"Exact amount within date tolerance"))
-        candidates.sort(key=lambda x:(x[0],x[1]))
-        if candidates:
-            best=candidates[0]
-            # Any equally ranked candidate is ambiguous and remains for manual review.
-            equally=[c for c in candidates if c[:2]==best[:2]]
-            if len(equally)>1:
-                b.match_status="Pending Review"
-                continue
-            g=best[2]
-            match=BankReconMatch(period_id=period.id,method=best[3],
-                confidence="Exact Match" if best[0]==0 else ("High Confidence" if best[0] in (1,2) else "Needs Review"),
-                amount=abs(_Decimal(str(b.amount))),created_by=session.get("actor_name"))
+            if g.id in used: continue
+            scored=_bank_recon_candidate_score(b,g,tolerance)
+            if scored is not None:
+                score,delta,reason,ref_match=scored
+                candidates.append((score,delta,g,reason,ref_match))
+        if not candidates: continue
+        candidates.sort(key=lambda x:(-x[0],x[1]))
+        best=candidates[0]
+        tied=[c for c in candidates if c[0]==best[0] and c[1]==best[1]]
+        if len(tied)>1 or (len(candidates)>1 and best[0]-candidates[1][0]<8):
+            # Preserve the leading candidate as a review proposal; never silently choose it.
+            score,delta,g,reason,ref_match=best
+            proposal=BankReconMatch(period_id=period.id,method="Ambiguous candidate; "+reason,
+                confidence="Needs Review",amount=abs(_Decimal(str(b.amount))),created_by=session.get("actor_name"))
+            db.session.add(proposal); db.session.flush()
+            db.session.add_all([BankReconMatchItem(match_id=proposal.id,transaction_id=b.id),BankReconMatchItem(match_id=proposal.id,transaction_id=g.id)])
+            b.match_status="Pending Review"; g.match_status="Pending Review"; used.add(g.id); proposed+=1
+            continue
+        score,delta,g,reason,ref_match=best
+        match=BankReconMatch(period_id=period.id,method="Intelligent score: "+reason,
+            confidence=("High Confidence" if score>=90 else "Medium Confidence" if score>=75 else "Needs Review"),
+            amount=abs(_Decimal(str(b.amount))),created_by=session.get("actor_name"))
+        db.session.add(match); db.session.flush()
+        db.session.add_all([BankReconMatchItem(match_id=match.id,transaction_id=b.id),BankReconMatchItem(match_id=match.id,transaction_id=g.id)])
+        if score>=82 and len(tied)==1:
+            b.match_status="Matched"; g.match_status="Matched"
+        else:
+            b.match_status="Pending Review"; g.match_status="Pending Review"; proposed+=1
+        used.add(g.id); made+=1
+    # Second pass: exact-sum grouped proposals (one bank line against 2-4 GL lines).
+    remaining_books=[g for g in books if g.id not in used and g.match_status=="Unmatched"]
+    for b in bank:
+        if b.match_status!="Unmatched": continue
+        pool=[g for g in remaining_books if abs((b.transaction_date-g.transaction_date).days)<=max(tolerance,3)
+              and g.currency==b.currency and _Decimal(str(b.amount))*_Decimal(str(g.amount))<0]
+        found=None
+        # Keep search bounded and conservative; group matches always require human confirmation.
+        from itertools import combinations
+        for n in range(2,min(4,len(pool))+1):
+            for combo in combinations(pool,n):
+                if abs(sum((_Decimal(str(x.amount)) for x in combo),_Decimal("0"))+_Decimal(str(b.amount)))<=_Decimal("0.01"):
+                    found=combo; break
+            if found: break
+        if found:
+            match=BankReconMatch(period_id=period.id,match_type="one-to-many",method="Exact total group; dates within tolerance",
+                confidence="Needs Review",amount=abs(_Decimal(str(b.amount))),created_by=session.get("actor_name"))
             db.session.add(match); db.session.flush()
-            db.session.add_all([BankReconMatchItem(match_id=match.id,transaction_id=b.id),
-                                BankReconMatchItem(match_id=match.id,transaction_id=g.id)])
-            b.match_status="Matched"; g.match_status="Matched"; used.add(g.id); made+=1
-    period.status="Pending Review" if any(t.match_status=="Pending Review" for t in bank) else "Matching in Progress"
-    _bank_recon_audit(period.id,"Automatic matching",f"{made} pairs; tolerance {tolerance} days")
-    db.session.commit(); flash(f"Created {made} automatic matches. Ambiguous candidates were left for review.","success")
+            db.session.add(BankReconMatchItem(match_id=match.id,transaction_id=b.id))
+            for g in found:
+                db.session.add(BankReconMatchItem(match_id=match.id,transaction_id=g.id)); g.match_status="Pending Review"; used.add(g.id)
+                if g in remaining_books: remaining_books.remove(g)
+            b.match_status="Pending Review"; proposed+=1
+    period.status="Pending Review" if proposed else "Matching in Progress"
+    _bank_recon_audit(period.id,"Intelligent matching",f"{made} one-to-one proposals; {proposed} requiring review; date tolerance {tolerance} days; references treated as supporting evidence")
+    db.session.commit()
+    flash(f"Matching completed: {made} one-to-one candidates and {proposed} items/groups requiring review. References were not mandatory; debit/credit direction was checked.","success")
+    return redirect(url_for("bank_recon_period",account_id=period.account_id,month=period.period))
+
+@app.route("/bank-reconciliation/match/<int:match_id>/review", methods=["POST"])
+def bank_recon_match_review(match_id):
+    _bank_recon_access()
+    match=BankReconMatch.query.get_or_404(match_id)
+    period=BankReconPeriod.query.get_or_404(match.period_id)
+    if period.status in ("Approved","Locked"): abort(403)
+    action=request.form.get("action")
+    if action not in ("Confirm","Reject"): abort(400)
+    items=BankReconMatchItem.query.filter_by(match_id=match.id).all()
+    txs=[BankReconTransaction.query.get(i.transaction_id) for i in items]
+    if action=="Confirm":
+        if not txs or any(t is None for t in txs): abort(400)
+        for t in txs: t.match_status="Matched"
+        match.confidence="User Confirmed"
+    else:
+        for t in txs:
+            if t: t.match_status="Unmatched"
+        for i in items: db.session.delete(i)
+        db.session.delete(match)
+    _bank_recon_audit(period.id,"Match "+action.lower(),f"Match {match_id}; {len(items)} transaction lines")
+    db.session.commit()
+    flash("Match confirmed." if action=="Confirm" else "Match rejected and transactions returned to unmatched status.","success")
+    return redirect(url_for("bank_recon_period",account_id=period.account_id,month=period.period))
+
+
+@app.route("/bank-reconciliation/period/<int:period_id>/manual-match", methods=["POST"])
+def bank_recon_manual_match(period_id):
+    _bank_recon_access()
+    period=BankReconPeriod.query.get_or_404(period_id)
+    if period.status in ("Approved","Locked"): abort(403)
+    bank_id=request.form.get("bank_transaction_id",type=int)
+    book_id=request.form.get("book_transaction_id",type=int)
+    bank=BankReconTransaction.query.filter_by(id=bank_id,period_id=period.id,source_type="BANK",match_status="Unmatched").first_or_404()
+    book=BankReconTransaction.query.filter(BankReconTransaction.id==book_id,BankReconTransaction.period_id==period.id,
+        BankReconTransaction.source_type.in_(["GL","CASHBOOK"]),BankReconTransaction.match_status=="Unmatched").first_or_404()
+    if bank.currency!=book.currency or abs(_Decimal(str(bank.amount))+_Decimal(str(book.amount)))>_Decimal("0.01"):
+        flash("Manual match rejected: amounts, currency or debit/credit direction do not agree. Resolve the difference before matching.","danger")
+    else:
+        match=BankReconMatch(period_id=period.id,method="Manual match confirmed by authorised user",confidence="User Confirmed",
+            amount=abs(_Decimal(str(bank.amount))),created_by=session.get("actor_name"))
+        db.session.add(match); db.session.flush()
+        db.session.add_all([BankReconMatchItem(match_id=match.id,transaction_id=bank.id),BankReconMatchItem(match_id=match.id,transaction_id=book.id)])
+        bank.match_status="Matched"; book.match_status="Matched"
+        _bank_recon_audit(period.id,"Manual match",f"Bank transaction {bank.id} matched with GL/Cashbook transaction {book.id}")
+        db.session.commit(); flash("Manual match recorded.","success")
     return redirect(url_for("bank_recon_period",account_id=period.account_id,month=period.period))
 
 @app.route("/bank-reconciliation/period/<int:period_id>/exception", methods=["POST"])
@@ -5248,16 +5444,22 @@ def bank_recon_statement(period_id):
     txs=BankReconTransaction.query.filter_by(period_id=period.id).all()
     bank=[t for t in txs if t.source_type=="BANK"]
     books=[t for t in txs if t.source_type in ("GL","CASHBOOK")]
-    bank.sort(key=lambda t:(t.transaction_date,t.id))
-    books.sort(key=lambda t:(t.transaction_date,t.id))
-    bank_closing=next((t.running_balance for t in reversed(bank) if t.running_balance is not None),None)
-    book_closing=next((t.running_balance for t in reversed(books) if t.running_balance is not None),None)
+    bank.sort(key=lambda t:(t.transaction_date,t.id)); books.sort(key=lambda t:(t.transaction_date,t.id))
+    bank_closing=period.bank_closing if period.bank_closing is not None else next((t.running_balance for t in reversed(bank) if t.running_balance is not None),None)
+    book_closing=period.book_closing if period.book_closing is not None else next((t.running_balance for t in reversed(books) if t.running_balance is not None),None)
     bank_unmatched=[t for t in bank if t.match_status!="Matched"]
     book_unmatched=[t for t in books if t.match_status!="Matched"]
+    bank_only_net=sum((_Decimal(str(t.amount or 0)) for t in bank_unmatched),_Decimal("0.00"))
+    book_only_net=sum((_Decimal(str(t.amount or 0)) for t in book_unmatched),_Decimal("0.00"))
+    adjusted_bank=(None if bank_closing is None else _Decimal(str(bank_closing))-book_only_net)
+    adjusted_books=(None if book_closing is None else _Decimal(str(book_closing))+bank_only_net)
+    difference=(None if adjusted_bank is None or adjusted_books is None else adjusted_bank-adjusted_books)
+    matched_bank_total=sum((abs(_Decimal(str(t.amount or 0))) for t in bank if t.match_status=="Matched"),_Decimal("0.00"))
     exceptions=BankReconException.query.filter_by(period_id=period.id).all()
     return render_template("bank_recon_statement.html",period=period,account=BankReconAccount.query.get(period.account_id),
         bank_closing=bank_closing,book_closing=book_closing,bank_unmatched=bank_unmatched,book_unmatched=book_unmatched,
-        exceptions=exceptions,difference=(None if bank_closing is None or book_closing is None else _Decimal(str(bank_closing))-_Decimal(str(book_closing))))
+        exceptions=exceptions,difference=difference,adjusted_bank=adjusted_bank,adjusted_books=adjusted_books,
+        bank_only_net=bank_only_net,book_only_net=book_only_net,matched_bank_total=matched_bank_total)
 
 @app.route("/bank-reconciliation/period/<int:period_id>/submit", methods=["POST"])
 def bank_recon_submit(period_id):
