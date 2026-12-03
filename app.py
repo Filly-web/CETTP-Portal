@@ -5334,16 +5334,28 @@ def bank_recon_period(account_id):
     all_txs=BankReconTransaction.query.filter_by(period_id=period.id).order_by(BankReconTransaction.transaction_date.desc(),BankReconTransaction.id.desc()).all()
     view=(request.args.get("view") or "unmatched").lower()
     if view not in ("all","matched","unmatched"): view="unmatched"
-    txs=all_txs if view=="all" else [t for t in all_txs if (t.match_status=="Matched") == (view=="matched")]
-    exceptions=BankReconException.query.filter_by(period_id=period.id).order_by(BankReconException.created_at.desc()).all()
+    filtered_txs=all_txs if view=="all" else [t for t in all_txs if (t.match_status=="Matched") == (view=="matched")]
+    exceptions_all=BankReconException.query.filter_by(period_id=period.id).order_by(BankReconException.created_at.desc()).all()
     matches=BankReconMatch.query.filter_by(period_id=period.id).all()
     bank_count=sum(1 for t in all_txs if t.source_type=="BANK")
     book_count=sum(1 for t in all_txs if t.source_type in ("GL","CASHBOOK"))
     matched_count=sum(1 for t in all_txs if t.match_status=="Matched")
     unmatched_count=sum(1 for t in all_txs if t.match_status!="Matched")
-    return render_template("bank_recon_period.html",account=account,period=period,txs=txs,exceptions=exceptions,
-        matches=matches,bank_count=bank_count,book_count=book_count,matched_count=matched_count,
-        unmatched_count=unmatched_count,current_view=view,categories=BANK_RECON_EXCEPTION_CATEGORIES)
+    page_size=10
+    def _page_number(value):
+        try: return max(1,int(value or 1))
+        except (TypeError,ValueError): return 1
+    tx_page=_page_number(request.args.get("page")); exception_page=_page_number(request.args.get("exceptions_page"))
+    tx_pages=max(1,(len(filtered_txs)+page_size-1)//page_size)
+    exception_pages=max(1,(len(exceptions_all)+page_size-1)//page_size)
+    tx_page=min(tx_page,tx_pages); exception_page=min(exception_page,exception_pages)
+    page_txs=filtered_txs[(tx_page-1)*page_size:tx_page*page_size]
+    page_exceptions=exceptions_all[(exception_page-1)*page_size:exception_page*page_size]
+    return render_template("bank_recon_period.html",account=account,period=period,txs=page_txs,all_txs=all_txs,
+        exceptions=page_exceptions,matches=matches,bank_count=bank_count,book_count=book_count,matched_count=matched_count,
+        unmatched_count=unmatched_count,current_view=view,categories=BANK_RECON_EXCEPTION_CATEGORIES,
+        tx_page=tx_page,tx_pages=tx_pages,tx_total=len(filtered_txs),exception_page=exception_page,
+        exception_pages=exception_pages,exception_total=len(exceptions_all),page_size=page_size)
 
 def _bank_recon_desc_similarity(a, b):
     aa=re.sub(r"[^a-z0-9 ]", " ", (a or "").lower())
@@ -5539,7 +5551,7 @@ def bank_recon_exception_status(exception_id):
     ex=BankReconException.query.get_or_404(exception_id)
     if ex.status in ("Approved","Carried Forward"): abort(403)
     status=request.form.get("status","")
-    if status not in ("Open","Under Review","Resolved","Carried Forward"): abort(400)
+    if status not in ("Open","Under Review","Resolved","Carried Forward","Included in Reconciliation"): abort(400)
     ex.status=status; _bank_recon_audit(ex.period_id,"Exception status",f"{ex.id}: {status}")
     db.session.commit(); return redirect(url_for("bank_recon_period",account_id=BankReconPeriod.query.get(ex.period_id).account_id,month=BankReconPeriod.query.get(ex.period_id).period))
 
@@ -5573,7 +5585,7 @@ def bank_recon_submit(period_id):
     p=BankReconPeriod.query.get_or_404(period_id)
     if p.status in ("Approved","Locked"): abort(403)
     open_ex=BankReconException.query.filter(BankReconException.period_id==p.id,
-        BankReconException.status.notin_(["Resolved","Approved"])).count()
+        BankReconException.status.notin_(["Resolved","Approved","Included in Reconciliation"])).count()
     pending=BankReconTransaction.query.filter_by(period_id=p.id,match_status="Pending Review").count()
     if open_ex or pending:
         flash(f"Cannot submit: {open_ex} open exception(s) and {pending} pending match(es) require review.","danger")
@@ -5696,6 +5708,69 @@ def bank_recon_export(period_id):
     ws.append(["Unmatched / pending / exception lines",sum(1 for t in txs if t.match_status!="Matched")])
     ws.freeze_panes="A8"; ws.column_dimensions['A'].width=58; ws.column_dimensions['B'].width=28
 
+    # Explicitly identify reviewed bank charges / VAT items included as reconciling items.
+    included_exceptions=[e for e in exceptions if e.status=="Included in Reconciliation"]
+    included_total=_Decimal("0.00")
+    for e in included_exceptions:
+        tx=BankReconTransaction.query.filter_by(id=e.transaction_id,period_id=p.id).first() if e.transaction_id else None
+        if tx:
+            included_total += _Decimal(str(tx.amount or 0))
+    ws.append([]); ws.append(["Reviewed items marked Included in Reconciliation", len(included_exceptions)])
+    ws.append(["Net signed amount of linked included transactions", float(included_total)])
+    ws.append(["Note", "Included items are separately disclosed below; avoid double-counting them in manual balance adjustments."])
+
+    # Main audit schedule: bank statement line is always shown first, followed by its GL/Cashbook counterpart.
+    pair=wb.create_sheet("Bank vs GL Matching")
+    pair.append(["Match Group","Line","Bank Date","Bank Reference","Bank Description","Bank Debit","Bank Credit","GL Date","GL Reference","GL Description","GL Debit","GL Credit","Match Method","Confidence / Status"])
+    match_items=BankReconMatchItem.query.all()
+    item_tx={i.transaction_id:i.match_id for i in match_items}
+    match_by_id={m.id:m for m in BankReconMatch.query.filter_by(period_id=p.id).all()}
+    grouped={}
+    for t in txs:
+        mid=item_tx.get(t.id)
+        if mid in match_by_id:
+            grouped.setdefault(mid,[]).append(t)
+    emitted=set()
+    def _add_pair_row(group_label, line_label, b=None, g=None, method="", confidence=""):
+        pair.append([group_label,line_label,
+            b.transaction_date if b else None,b.reference if b else None,b.description if b else None,
+            float(b.debit or 0) if b else None,float(b.credit or 0) if b else None,
+            g.transaction_date if g else None,g.reference if g else None,g.description if g else None,
+            float(g.debit or 0) if g else None,float(g.credit or 0) if g else None,method,confidence])
+    for mid, members in sorted(grouped.items()):
+        m=match_by_id[mid]
+        b_rows=sorted([t for t in members if t.source_type=="BANK"],key=lambda t:(t.transaction_date,t.id))
+        g_rows=sorted([t for t in members if t.source_type in ("GL","CASHBOOK")],key=lambda t:(t.transaction_date,t.id))
+        label=f"MATCH-{mid}"
+        if b_rows and g_rows:
+            for idx,b in enumerate(b_rows):
+                g=g_rows[idx] if idx<len(g_rows) else None
+                _add_pair_row(label,"Matched pair" if g else "Bank side",b,g,m.method,m.confidence)
+                emitted.add(b.id)
+                if g: emitted.add(g.id)
+            for g in g_rows[len(b_rows):]:
+                _add_pair_row(label,"Additional GL side",None,g,m.method,m.confidence); emitted.add(g.id)
+        else:
+            for t in members:
+                if t.source_type=="BANK": _add_pair_row(label,"Bank only in match group",t,None,m.method,m.confidence)
+                else: _add_pair_row(label,"GL only in match group",None,t,m.method,m.confidence)
+                emitted.add(t.id)
+    for t in sorted(txs,key=lambda x:(x.transaction_date,x.id)):
+        if t.id in emitted: continue
+        if t.source_type=="BANK": _add_pair_row("UNMATCHED","Bank statement – no GL match",t,None,"",t.match_status)
+        else: _add_pair_row("UNMATCHED","GL/Cashbook – no bank match",None,t,"",t.match_status)
+    pair.freeze_panes="A2"; pair.auto_filter.ref=pair.dimensions
+    for col,width in {'A':16,'B':27,'C':14,'D':22,'E':48,'F':16,'G':16,'H':14,'I':22,'J':48,'K':16,'L':16,'M':58,'N':22}.items(): pair.column_dimensions[col].width=width
+
+    inc=wb.create_sheet("Included Recon Items")
+    inc.append(["Category","Bank / GL Date","Source","Reference","Description","Signed Amount","Review Status","Explanation / Evidence"])
+    for e in included_exceptions:
+        tx=BankReconTransaction.query.filter_by(id=e.transaction_id,period_id=p.id).first() if e.transaction_id else None
+        inc.append([e.category,tx.transaction_date if tx else None,tx.source_type if tx else None,tx.reference if tx else None,
+                    tx.description if tx else None,float(tx.amount or 0) if tx else None,e.status,e.explanation])
+    inc.freeze_panes="A2"; inc.auto_filter.ref=inc.dimensions
+    for col,width in {'A':26,'B':16,'C':14,'D':22,'E':48,'F':18,'G':28,'H':60}.items(): inc.column_dimensions[col].width=width
+
     def transaction_sheet(title, rows):
         sh=wb.create_sheet(title); sh.append(["Source","Date","Value Date","Reference","Description","Debit","Credit","Signed Amount","Currency","Status"])
         for t in rows: sh.append([t.source_type,t.transaction_date,t.value_date,t.reference,t.description,float(t.debit or 0),float(t.credit or 0),float(t.amount or 0),t.currency,t.match_status])
@@ -5710,7 +5785,7 @@ def bank_recon_export(period_id):
 
     vat=wb.create_sheet("VAT on Bank Charges")
     vat.append(["Potential bank-charge VAT review – estimates only; verify bank tax invoice / VAT evidence before claiming input VAT"])
-    vat.append(["Date","Bank Reference","Description","Bank Charge Base (TZS)","VAT Rate","Estimated VAT","VAT per GL / Tax Invoice","Variance","Evidence / Review Notes"])
+    vat.append(["Date","Bank Reference","Description","Bank Charge Base (TZS)","VAT Rate","Estimated VAT","VAT per GL / Tax Invoice","Variance","GL Match / Reference","Marked for Reconciliation?","Evidence / Review Notes"])
     keywords=("bank charge","bank fee","commission","service charge","ledger fee","transaction fee","sms fee","maintenance fee")
     row=3
     for t in bank:
@@ -5718,12 +5793,15 @@ def bank_recon_export(period_id):
         if t.debit and abs(float(t.debit))>0 and any(k in desc for k in keywords):
             vat.cell(row,1,t.transaction_date); vat.cell(row,2,t.reference); vat.cell(row,3,t.description)
             vat.cell(row,4,abs(float(t.debit))); vat.cell(row,5,0.18); vat.cell(row,6,f'=D{row}*E{row}')
-            vat.cell(row,7,None); vat.cell(row,8,f'=IF(G{row}="","",F{row}-G{row})');
-            vat.cell(row,9,"Confirm VAT treatment and supporting tax invoice; do not claim estimated VAT without evidence")
+            vat.cell(row,7,None); vat.cell(row,8,f'=IF(G{row}="","",F{row}-G{row})')
+            linked=[e for e in exceptions if e.transaction_id==t.id and e.category in ("Bank Charges","VAT on Bank Charges")]
+            vat.cell(row,9,"; ".join(e.category+" / "+e.status for e in linked) if linked else "Not yet classified")
+            vat.cell(row,10,"YES" if any(e.status=="Included in Reconciliation" for e in linked) else "NO")
+            vat.cell(row,11,"Confirm VAT treatment and supporting tax invoice; estimate is not a VAT claim")
             row+=1
-    if row==3: vat.append(["No likely bank-charge lines identified from transaction descriptions. Review unmatched bank debits and add relevant items manually."])
+    if row==3: vat.append(["No likely bank-charge lines identified from transaction descriptions. Classify relevant bank debit transactions as Bank Charges or VAT on Bank Charges in the worklist."])
     vat.freeze_panes="A3"; vat.auto_filter.ref=f"A2:I{max(2,row-1)}"
-    for col,width in {'A':14,'B':22,'C':48,'D':22,'E':14,'F':18,'G':24,'H':18,'I':72}.items(): vat.column_dimensions[col].width=width
+    for col,width in {'A':14,'B':22,'C':48,'D':22,'E':14,'F':18,'G':24,'H':18,'I':34,'J':24,'K':72}.items(): vat.column_dimensions[col].width=width
     for r in range(3,row): vat.cell(r,5).number_format='0.00%'
 
     data=BytesIO(); wb.save(data); data.seek(0)
