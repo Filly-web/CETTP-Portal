@@ -77,29 +77,30 @@ The cancellation/endorsement workflow checks for repeated actions across initiat
 - Destructive actions use POST requests protected by Flask-WTF CSRF.
 
 
-## Centralized Yahoo SMTP email service (V3.3.0)
+## Centralized Gmail SMTP email service (V3.11.7)
 
-All outbound CETTP email is routed through one central delivery function. It is used for new cancellation/endorsement case notifications, Investment WHT maturity and certificate reminders, and the email configuration test. The **Email Settings & Logs** workspace shows the active non-secret SMTP settings, sends a test message, and displays the latest 100 delivery attempts in the central `portal_email_logs` table. Existing case-level and Investment WHT reminder logs are retained for their respective workflows.
+All outbound CETTP email is routed through one central Gmail SMTP delivery function. It is used for cancellation/endorsement case notifications, Investment WHT maturity and certificate reminders, user access emails, and the email configuration test. The **Email Settings & Logs** workspace shows the active non-secret SMTP settings, sends a test message, and displays the latest 100 delivery attempts.
 
 Configure these variables in the existing Render service environment:
 
 | Variable | Purpose |
 |---|---|
-| `SMTP_HOST` | Yahoo SMTP host; set to `smtp.mail.yahoo.com`. |
-| `SMTP_PORT` | `587` for STARTTLS (or `465` for implicit TLS). |
-| `SMTP_USERNAME` | `temporarytin2026@yahoo.com`. |
-| `SMTP_PASSWORD` | Yahoo-generated App Password. Store only as a Render secret; never commit it. |
-| `SMTP_FROM` | Approved sender address, normally `temporarytin2026@yahoo.com`. |
+| `SMTP_HOST` | `smtp.gmail.com`. The application also ignores a legacy Yahoo host value and falls back to Gmail. |
+| `SMTP_PORT` | `587` using STARTTLS (or `465` for implicit TLS). |
+| `SMTP_USERNAME` | The Gmail address used to send CETTP notifications. |
+| `SMTP_PASSWORD` | Google App Password for that Gmail account. Store only as a Render secret; never commit it. Spaces copied from Google's grouped display are automatically removed. |
+| `SMTP_FROM` | The same Gmail sender address; may be omitted, in which case `SMTP_USERNAME` is used. |
 | `SMTP_TIMEOUT` | Optional connection timeout in seconds; default 15, allowed range 5–60. |
 | `CETTP_TAX_COMPLIANCE_EMAIL` | Approved recipient(s), comma/semicolon separated. |
 | `CETTP_INVESTMENT_WHT_EMAIL` | Optional Investment WHT recipient override; falls back to `CETTP_TAX_COMPLIANCE_EMAIL`. |
 | `CETTP_EMAIL_TEST_TO` | Optional default test recipient. |
 | `CETTP_BASE_URL` | Public CETTP base URL used in case notification links. |
 
-Use STARTTLS on port 587. The application does not embed any Yahoo App Password. A connection timeout is recorded with its exception type and detail in the central email log; email failure does not roll back case submission or other CETTP work. Render Free networking may still prevent outbound SMTP connections; this package improves diagnostics but cannot override hosting-provider network restrictions.
+**Google setup:** Enable 2-Step Verification on the Gmail account, generate an App Password for CETTP, and use that App Password as `SMTP_PASSWORD`. Do not use the normal Gmail account password. In Render, replace the old Yahoo values for `SMTP_HOST`, `SMTP_USERNAME`, `SMTP_PASSWORD`, and `SMTP_FROM` with the Gmail values. Set `SMTP_HOST=smtp.gmail.com`, `SMTP_PORT=587`, `SMTP_USERNAME` to the Gmail address, `SMTP_PASSWORD` to its App Password, and `SMTP_FROM` to the same Gmail address (or omit it). The application rejects a Yahoo username and ignores legacy Yahoo host/from values so the old Yahoo sender is not used.
 
-Open **Email Settings & Logs** from the Tax Compliance sidebar to test delivery and inspect outcomes. All existing database tables and production records are preserved; startup `db.create_all()` creates the new central email audit table if it is not already present and does not drop or reset tables.
+Use STARTTLS on port 587. No email password is embedded in the source. Delivery attempts are recorded in the central email log; email failure does not roll back case submission or other CETTP work. Render Free networking may still prevent outbound SMTP connections; the application cannot override hosting-provider network restrictions.
 
+Open **Email Settings & Logs** from the Tax Compliance sidebar to test delivery and inspect outcomes. Existing database tables and production records are preserved; no database migration is required for this SMTP provider change.
 
 ## In-app Tax Compliance notifications (no email required)
 

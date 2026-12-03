@@ -711,14 +711,22 @@ def _central_send_email(module, event_key, subject, body, recipients=None, refer
     recipients = recipients if recipients is not None else _notification_recipients()
     recipients = [str(x).strip() for x in (recipients or []) if str(x).strip()]
     recipient_label = ", ".join(recipients) if recipients else "NOT_CONFIGURED"
-    host = os.environ.get("SMTP_HOST", "smtp.mail.yahoo.com").strip()
+    host = os.environ.get("SMTP_HOST", "smtp.gmail.com").strip()
+    # Ignore legacy Yahoo host values so an old Render setting cannot keep CETTP
+    # routing notifications through Yahoo after this upgrade.
+    if "yahoo" in host.lower():
+        host = "smtp.gmail.com"
     try:
         port = int(os.environ.get("SMTP_PORT", "587"))
     except (TypeError, ValueError):
         port = 587
     username = os.environ.get("SMTP_USERNAME", "").strip()
-    password = os.environ.get("SMTP_PASSWORD", "")
-    sender = os.environ.get("SMTP_FROM", "temporarytin2026@yahoo.com").strip()
+    # Google App Passwords are commonly displayed with spaces; SMTP expects the
+    # same 16 characters without visual grouping spaces.
+    password = os.environ.get("SMTP_PASSWORD", "").replace(" ", "").strip()
+    sender = os.environ.get("SMTP_FROM", "").strip() or username
+    if "yahoo" in sender.lower():
+        sender = username
     try:
         timeout = max(5, min(int(os.environ.get("SMTP_TIMEOUT", "15")), 60))
     except (TypeError, ValueError):
@@ -728,8 +736,10 @@ def _central_send_email(module, event_key, subject, body, recipients=None, refer
     delivery_error = None
     if not recipients:
         delivery_error = "No recipient configured."
+    elif "yahoo" in username.lower():
+        delivery_error = "Yahoo sender credentials are no longer supported. Set SMTP_USERNAME to the Gmail address and SMTP_PASSWORD to its Google App Password in Render."
     elif not username or not password or not sender:
-        delivery_error = "SMTP credentials incomplete. Set SMTP_USERNAME, SMTP_PASSWORD and SMTP_FROM in Render."
+        delivery_error = "Gmail SMTP credentials incomplete. Set SMTP_USERNAME, SMTP_PASSWORD and SMTP_FROM (or let SMTP_FROM use SMTP_USERNAME) in Render."
     else:
         message = EmailMessage()
         message["Subject"] = subject or "CETTP notification"
@@ -906,12 +916,12 @@ def tax_email_settings():
     if not _tax_required(): return redirect(url_for("home"))
     logs = PortalEmailLog.query.order_by(PortalEmailLog.created_at.desc(), PortalEmailLog.id.desc()).limit(100).all()
     return render_template("tax_email_settings.html", email_logs=logs,
-        smtp_host=os.environ.get("SMTP_HOST", "smtp.mail.yahoo.com"),
+        smtp_host=(os.environ.get("SMTP_HOST", "smtp.gmail.com") if "yahoo" not in os.environ.get("SMTP_HOST", "smtp.gmail.com").lower() else "smtp.gmail.com"),
         smtp_port=os.environ.get("SMTP_PORT", "587"),
         smtp_username=os.environ.get("SMTP_USERNAME", ""),
-        smtp_from=os.environ.get("SMTP_FROM", "temporarytin2026@yahoo.com"),
+        smtp_from=(os.environ.get("SMTP_FROM", "").strip() or os.environ.get("SMTP_USERNAME", "").strip()),
         recipients=os.environ.get("CETTP_TAX_COMPLIANCE_EMAIL", ""),
-        configured=bool(os.environ.get("SMTP_USERNAME") and os.environ.get("SMTP_PASSWORD") and os.environ.get("SMTP_FROM")))
+        configured=bool(os.environ.get("SMTP_USERNAME") and "yahoo" not in os.environ.get("SMTP_USERNAME", "").lower() and os.environ.get("SMTP_PASSWORD") and (os.environ.get("SMTP_FROM") or os.environ.get("SMTP_USERNAME"))))
 
 
 @app.route("/tax-email/test", methods=["POST"])
@@ -925,7 +935,7 @@ def tax_email_test():
         flash("Enter a test recipient or configure CETTP_TAX_COMPLIANCE_EMAIL.", "danger")
         return redirect(url_for("tax_email_settings"))
     subject = "CETTP email configuration test"
-    body = f"This is a test email from Britam CETTP.\n\nSent at (UTC): {datetime.utcnow():%Y-%m-%d %H:%M:%S}\nSMTP host: {os.environ.get('SMTP_HOST', 'smtp.mail.yahoo.com')}\nSMTP port: {os.environ.get('SMTP_PORT', '587')}\n\nIf you received this message, central CETTP email delivery is working."
+    body = f"This is a test email from Britam CETTP.\n\nSent at (UTC): {datetime.utcnow():%Y-%m-%d %H:%M:%S}\nSMTP host: {('smtp.gmail.com' if 'yahoo' in os.environ.get('SMTP_HOST', 'smtp.gmail.com').lower() else os.environ.get('SMTP_HOST', 'smtp.gmail.com'))}\nSMTP port: {os.environ.get('SMTP_PORT', '587')}\n\nIf you received this message, central CETTP email delivery is working."
     ok, error = _central_send_email("email_settings", "configuration_test", subject, body, recipients=recipients)
     if ok: flash(f"Test email sent successfully to {', '.join(recipients)}.", "success")
     else: flash(f"Email test failed: {error or 'Unknown email delivery error'}", "danger")
