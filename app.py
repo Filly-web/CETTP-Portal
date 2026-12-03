@@ -5503,6 +5503,60 @@ def bank_recon_lock(period_id):
     db.session.commit(); flash("Approved reconciliation locked.","success")
     return redirect(url_for("bank_recon_period",account_id=p.account_id,month=p.period))
 
+@app.route("/bank-reconciliation/period/<int:period_id>/reset", methods=["POST"])
+def bank_recon_reset(period_id):
+    """Administrator-only reset of reconciliation data for one account/period."""
+    _bank_recon_admin()
+    period=BankReconPeriod.query.get_or_404(period_id)
+    mode=(request.form.get("mode") or "").strip().lower()
+    confirmation=(request.form.get("confirmation") or "").strip().upper()
+    if mode not in ("matches", "all"):
+        abort(400)
+    expected="CLEAR MATCHES" if mode=="matches" else "RESET PERIOD"
+    if confirmation != expected:
+        flash(f"Type {expected} exactly to confirm this action.","danger")
+        return redirect(url_for("bank_recon_period",account_id=period.account_id,month=period.period))
+    if mode=="matches" and period.status in ("Pending Approval", "Approved", "Locked"):
+        flash("Matching can only be cleared while the period is not submitted, approved or locked. Return/reopen the period first.","warning")
+        return redirect(url_for("bank_recon_period",account_id=period.account_id,month=period.period))
+    try:
+        tx_count=BankReconTransaction.query.filter_by(period_id=period.id).count()
+        match_count=BankReconMatch.query.filter_by(period_id=period.id).count()
+        exception_count=BankReconException.query.filter_by(period_id=period.id).count()
+        batch_count=BankReconBatch.query.filter_by(period_id=period.id).count()
+        approval_count=BankReconApproval.query.filter_by(period_id=period.id).count()
+        match_ids=[r[0] for r in db.session.query(BankReconMatch.id).filter_by(period_id=period.id).all()]
+        if match_ids:
+            BankReconMatchItem.query.filter(BankReconMatchItem.match_id.in_(match_ids)).delete(synchronize_session=False)
+        BankReconMatch.query.filter_by(period_id=period.id).delete(synchronize_session=False)
+        if mode=="matches":
+            BankReconTransaction.query.filter_by(period_id=period.id).update({BankReconTransaction.match_status:"Unmatched"},synchronize_session=False)
+            period.status="Data Imported" if batch_count else "Not Started"
+            detail=(f"Matching cleared; retained {tx_count} transactions, {batch_count} import batches and {exception_count} exceptions. "
+                    f"Removed {match_count} match proposals/records.")
+            action="Matching cleared"
+        else:
+            BankReconException.query.filter_by(period_id=period.id).delete(synchronize_session=False)
+            BankReconTransaction.query.filter_by(period_id=period.id).delete(synchronize_session=False)
+            BankReconBatch.query.filter_by(period_id=period.id).delete(synchronize_session=False)
+            BankReconApproval.query.filter_by(period_id=period.id).delete(synchronize_session=False)
+            period.status="Not Started"
+            period.bank_opening=None; period.bank_closing=None
+            period.book_opening=None; period.book_closing=None
+            period.prepared_by=None; period.reviewed_by=None; period.approved_by=None
+            detail=(f"Entire period reset; removed {tx_count} transactions, {batch_count} import batches, "
+                    f"{match_count} matches, {exception_count} exceptions and {approval_count} approval records. "
+                    "Account setup and audit history retained.")
+            action="Entire reconciliation reset"
+        _bank_recon_audit(period.id,action,detail)
+        db.session.commit()
+        flash("Reconciliation reset successfully. You can start afresh.","success")
+    except Exception as exc:
+        db.session.rollback()
+        logger.exception("Bank reconciliation reset failed for period %s",period_id)
+        flash(f"Reset failed; no changes were committed: {exc}","danger")
+    return redirect(url_for("bank_recon_period",account_id=period.account_id,month=period.period))
+
 @app.route("/bank-reconciliation/period/<int:period_id>/export")
 def bank_recon_export(period_id):
     _bank_recon_access()
