@@ -4938,7 +4938,7 @@ class BankReconMatch(db.Model):
     id = db.Column(db.Integer, primary_key=True)
     period_id = db.Column(db.Integer, ForeignKey("bank_recon_periods.id"), nullable=False, index=True)
     match_type = db.Column(db.String(30), nullable=False, default="one-to-one")
-    method = db.Column(db.String(80), nullable=False)
+    method = db.Column(db.String(255), nullable=False)
     confidence = db.Column(db.String(30), nullable=False)
     amount = db.Column(Numeric(18,2), nullable=False)
     created_by = db.Column(db.String(160))
@@ -5700,6 +5700,18 @@ def _run_safe_startup_migrations():
     """
     try:
         inspector = inspect(db.engine)
+        # Widen intelligent match explanations without changing or deleting records.
+        if inspector.has_table("bank_recon_matches") and db.engine.dialect.name == "postgresql":
+            match_columns = {column["name"]: column for column in inspector.get_columns("bank_recon_matches")}
+            method_column = match_columns.get("method")
+            current_length = getattr(method_column.get("type"), "length", None) if method_column else None
+            if method_column and current_length is not None and current_length < 255:
+                with db.engine.begin() as connection:
+                    connection.execute(text(
+                        "ALTER TABLE bank_recon_matches ALTER COLUMN method TYPE VARCHAR(255)"
+                    ))
+                logger.info("Applied additive migration: bank_recon_matches.method widened to VARCHAR(255)")
+
         if not inspector.has_table("portal_email_logs"):
             # db.create_all() should have created it; fail visibly if it did not.
             logger.warning("Startup migration skipped: portal_email_logs table not found")
