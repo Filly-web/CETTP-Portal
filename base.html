@@ -1,6 +1,39 @@
-{% extends "base.html" %}{% block title %}Tax Update | {{ case.reference }}{% endblock %}
-{% block content %}<div class="mb-4"><a href="{{ url_for('case_detail', case_id=case.id) }}" class="small text-decoration-none">← Back to case</a><div class="eyebrow mt-3">TAX COMPLIANCE</div><h1 class="page-title">Update {{ case.reference }}</h1><p class="text-muted">Record tax review, documentation and TRA processing outcomes.</p></div>
-<form method="post" class="form-panel">{{ form.hidden_tag() }}<div class="form-section"><h2>01 · Workflow and TRA status</h2><div class="row g-3"><div class="col-md-6">{{ form.workflow_status.label(class="form-label") }}{{ form.workflow_status(class="form-select") }}</div><div class="col-md-6">{{ form.tra_status.label(class="form-label") }}{{ form.tra_status(class="form-select") }}</div><div class="col-md-6">{{ form.tax_owner.label(class="form-label") }}{{ form.tax_owner(class="form-control", placeholder="Officer responsible") }}</div><div class="col-md-6">{{ form.tra_reference.label(class="form-label") }}{{ form.tra_reference(class="form-control", placeholder="TRA acknowledgement / reference") }}</div></div></div>
-<div class="form-section"><h2>02 · Supporting documents</h2><div class="row g-3"><div class="col-md-4">{{ form.credit_note_no.label(class="form-label") }}{{ form.credit_note_no(class="form-control") }}</div><div class="col-md-4">{{ form.replacement_invoice_no.label(class="form-label") }}{{ form.replacement_invoice_no(class="form-control") }}</div><div class="col-md-4">{{ form.adjustment_reference.label(class="form-label") }}{{ form.adjustment_reference(class="form-control") }}</div><div class="col-12">{{ form.tax_notes.label(class="form-label") }}{{ form.tax_notes(class="form-control", rows="4", placeholder="Document tax review, VAT treatment, IDRAS status, outstanding items and follow-up actions") }}</div></div></div>
-<div class="form-section"><h2>03 · Closure</h2><div class="alert alert-light border small">Only select <strong>Closed</strong> when all required checks and follow-ups are complete or the reason for an exception is documented.</div>{{ form.closure_notes.label(class="form-label") }}{{ form.closure_notes(class="form-control", rows="3", placeholder="Closure confirmation and any exception / rationale") }}</div>
-<div class="d-flex justify-content-end gap-2"><a class="btn btn-outline-secondary" href="{{ url_for('case_detail', case_id=case.id) }}">Cancel</a>{{ form.submit(class="btn btn-primary btn-lg") }}</div></form>{% endblock %}
+{% extends 'base.html' %}
+{% block title %}Create Digital Tax Invoice{% endblock %}
+{% block content %}
+<div class="container-fluid py-3">
+  <div class="d-flex flex-wrap justify-content-between align-items-start gap-2 mb-4">
+    <div><h2>Create Digital Tax Invoice</h2><p class="text-muted mb-0">Complete the invoice details below. Review the Word preview before submitting it to Tax Compliance.</p></div>
+    <a class="btn btn-outline-secondary" href="{{ url_for('efd_request_new') }}">Back to submission options</a>
+  </div>
+  <form method="post" action="{{ url_for('efd_request_digital_preview') }}" class="card shadow-sm">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+    <div class="card-body p-4">
+      <h5 class="mb-3">Insured and customer information</h5>
+      <div class="row g-3">
+        <div class="col-md-6"><label class="form-label">Name of Insured *</label><input class="form-control" name="insured_name" maxlength="180" required></div>
+        <div class="col-md-6"><label class="form-label">Address *</label><input class="form-control" name="address" maxlength="300" required></div>
+        <div class="col-md-4"><label class="form-label">Customer ID *</label><input class="form-control" name="customer_id" maxlength="100" required></div>
+        <div class="col-md-4"><label class="form-label">VRN</label><input class="form-control" name="vrn" maxlength="50"></div>
+        <div class="col-md-4"><label class="form-label">Reference *</label><input class="form-control" name="reference" maxlength="180" required></div>
+        <div class="col-md-6"><label class="form-label">Agent</label><input class="form-control" name="agent" maxlength="180"></div>
+        <div class="col-md-6"><label class="form-label">Type of Cover *</label><input class="form-control" name="cover_type" maxlength="180" required></div>
+        <div class="col-md-6"><label class="form-label">Debit Note Number *</label><input class="form-control" name="debit_note" maxlength="100" required></div>
+      </div>
+      <hr class="my-4"><h5 class="mb-3">Invoice description and amounts</h5>
+      <div class="mb-3"><label class="form-label">Details of the Invoice *</label><textarea class="form-control" name="description" rows="3" maxlength="300" required></textarea></div>
+      <div class="row g-3">
+        <div class="col-md-4"><label class="form-label">Net Premium (TZS) *</label><input class="form-control" type="number" name="net_amount" min="0.01" step="0.01" required></div>
+        <div class="col-md-4"><label class="form-label">VAT Rate *</label><select class="form-select" name="vat_rate" required><option value="">Select VAT rate</option><option value="0">0%</option><option value="18">18%</option></select></div>
+        <div class="col-md-4"><label class="form-label">Prepared By</label><input class="form-control" value="{{ actor_name or 'Logged-in Initiator' }}" readonly><div class="form-text">Captured automatically from your CETTP account.</div></div>
+      </div>
+      <hr class="my-4"><h5 class="mb-3">Approval information</h5>
+      <div class="row g-3">
+        <div class="col-md-6"><label class="form-label">Manager Name *</label><input class="form-control" name="manager_name" maxlength="180" required></div>
+        <div class="col-md-6"><label class="form-label">Invoice Date</label><input class="form-control" value="{{ now_date if now_date is defined else '' }}" placeholder="Automatically captured on preview" readonly><div class="form-text">The invoice date is captured automatically when you preview the invoice.</div></div>
+      </div>
+    </div>
+    <div class="card-footer bg-white d-flex flex-wrap justify-content-between gap-2 p-3"><a class="btn btn-outline-secondary" href="{{ url_for('efd_request_new') }}">Cancel</a><button class="btn btn-primary" type="submit">Generate Word Preview</button></div>
+  </form>
+</div>
+{% endblock %}

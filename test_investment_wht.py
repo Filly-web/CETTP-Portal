@@ -1,8 +1,21 @@
-{% extends "base.html" %}
-{% block title %}Email Settings & Logs | CETTP{% endblock %}
+{% extends "base.html" %}{% block title %}CETTP | Sign in{% endblock %}
 {% block content %}
-<div class="page-intro d-flex justify-content-between align-items-center flex-wrap gap-3 mb-4"><div><div class="eyebrow">CENTRAL NOTIFICATION SERVICE</div><h1 class="page-title">Email Settings &amp; Logs</h1><p class="text-muted mb-0">All CETTP email notifications use one Yahoo SMTP delivery service.</p></div><span class="badge text-bg-{{ 'success' if configured else 'warning' }}">{{ 'SMTP credentials configured' if configured else 'SMTP credentials incomplete' }}</span></div>
-<div class="row g-3 mb-4"><div class="col-lg-6"><div class="card shadow-sm h-100"><div class="card-header bg-white fw-bold">Central Yahoo SMTP configuration</div><div class="card-body"><dl class="row mb-0"><dt class="col-sm-4">SMTP host</dt><dd class="col-sm-8">{{ smtp_host }}</dd><dt class="col-sm-4">Port</dt><dd class="col-sm-8">{{ smtp_port }}</dd><dt class="col-sm-4">Username</dt><dd class="col-sm-8">{{ smtp_username or 'Not configured' }}</dd><dt class="col-sm-4">Sender</dt><dd class="col-sm-8">{{ smtp_from }}</dd><dt class="col-sm-4">Recipients</dt><dd class="col-sm-8">{{ recipients or 'Not configured' }}</dd></dl><p class="small text-muted mt-3 mb-0">SMTP_PASSWORD is never displayed. Configure SMTP_HOST, SMTP_PORT, SMTP_USERNAME, SMTP_PASSWORD, SMTP_FROM and CETTP_TAX_COMPLIANCE_EMAIL in the existing Render service environment. Use a Yahoo-generated App Password.</p></div></div></div>
-<div class="col-lg-6"><div class="card shadow-sm h-100"><div class="card-header bg-white fw-bold">Send test email</div><div class="card-body"><p class="small text-muted">This sends a real test message through the same central service used by case notifications and Investment WHT reminders.</p><form method="post" action="{{ url_for('tax_email_test') }}"><input type="hidden" name="csrf_token" value="{{ csrf_token() }}"><label class="form-label">Test recipient email</label><input class="form-control mb-3" type="email" name="test_recipient" placeholder="Leave blank to use CETTP_TAX_COMPLIANCE_EMAIL"><button class="btn btn-primary">Test email delivery</button></form></div></div></div></div>
-<div class="card shadow-sm"><div class="card-header bg-white fw-bold">Central notification log (latest 100)</div><div class="table-responsive"><table class="table table-sm table-hover align-middle mb-0"><thead><tr><th>Date (UTC)</th><th>Module</th><th>Event</th><th>Recipient</th><th>Subject</th><th>Status</th><th>Error</th></tr></thead><tbody>{% for log in email_logs %}<tr><td class="text-nowrap">{{ log.created_at.strftime('%Y-%m-%d %H:%M:%S') }}</td><td>{{ log.module }}</td><td>{{ log.event_key }}</td><td>{{ log.recipient }}</td><td>{{ log.subject }}</td><td><span class="badge text-bg-{{ 'success' if log.status=='sent' else 'warning' if log.status=='not_configured' else 'danger' }}">{{ log.status }}</span></td><td class="small text-danger">{{ log.error_message or '' }}</td></tr>{% else %}<tr><td colspan="7" class="text-center text-muted py-4">No email attempts recorded yet.</td></tr>{% endfor %}</tbody></table></div></div>
+<section class="login-stage">
+ <div class="login-brand-panel">
+  <div class="login-brand-lockup"><span class="login-brand-mark">B</span><span>BRITAM<small>INSURANCE · TANZANIA</small></span></div>
+  <div class="login-brand-copy"><span class="login-eyebrow">CORPORATE TAX OPERATIONS</span><h1>Tax compliance.<br>Under control.</h1><p>A central workspace for tax administration, reconciliation, requests and compliance oversight.</p></div>
+  <div class="login-brand-footer"><span class="brand-stripe"><i></i><i></i><i></i></span><span>With you every step of the way.</span></div>
+ </div>
+ <div class="login-choice-panel">
+  <div class="login-choice-inner"><div class="login-eyebrow dark">CETTP · SECURE WORKSPACE</div><h2>Welcome to CETTP</h2><p class="login-lead">Sign in using your Britam work email and assigned password.</p>
+   <div class="login-workspace-list">
+    <a class="login-workspace" href="{{ url_for('login') }}"><span class="login-workspace-icon staff"><i class="bi bi-person-workspace"></i></span><span><strong>Initiator</strong><small>Submit and track requests</small></span><i class="bi bi-arrow-up-right"></i></a>
+    <a class="login-workspace" href="{{ url_for('login') }}"><span class="login-workspace-icon tax"><i class="bi bi-shield-check"></i></span><span><strong>Tax Compliance</strong><small>Review, reconcile and manage tax activities</small></span><i class="bi bi-arrow-up-right"></i></a>
+    <a class="login-workspace" href="{{ url_for('efd_portal.dashboard') }}"><span class="login-workspace-icon efd"><i class="bi bi-receipt-cutoff"></i></span><span><strong>EFD Invoice</strong><small>Prepare and process invoice documents</small></span><i class="bi bi-arrow-up-right"></i></a>
+   </div>
+   <div class="login-security-note"><i class="bi bi-info-circle"></i><span>Access to each workspace is governed by its assigned access controls.</span></div>
+   <div class="login-version">CETTP V3.6.2 <span>·</span> Internal use only</div>
+  </div>
+ </div>
+</section>
 {% endblock %}
