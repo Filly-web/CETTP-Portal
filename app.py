@@ -1119,6 +1119,26 @@ def smart_todo_carry_forward(task_id):
     return redirect(url_for("smart_todo"))
 
 
+@app.route("/smart-to-do/scheduled-check", methods=["POST"])
+@csrf.exempt
+def smart_todo_scheduled_check():
+    """Secure external-scheduler entry point; no user login session required."""
+    expected = os.environ.get("SMART_TODO_CRON_TOKEN", "").strip()
+    auth_header = request.headers.get("Authorization", "").strip()
+    supplied = auth_header[7:].strip() if auth_header.lower().startswith("bearer ") else request.headers.get("X-CETTP-REMINDER-TOKEN", "").strip()
+    if not expected or not supplied or not hmac.compare_digest(expected, supplied):
+        return jsonify({"ok": False, "error": "Unauthorized"}), 401
+    try:
+        from smart_todo_reminders import run_smart_todo_reminders
+        stats = run_smart_todo_reminders()
+        logger.info("Smart To Do external scheduled check completed: %s", stats)
+        return jsonify({"ok": True, "message": "Smart To Do scheduled check completed", "stats": stats}), 200
+    except Exception:
+        db.session.rollback()
+        logger.exception("Smart To Do external scheduled check failed")
+        return jsonify({"ok": False, "error": "Scheduled check failed; inspect CETTP application logs"}), 500
+
+
 @app.route("/smart-to-do/day-names", methods=["POST"])
 def smart_todo_day_names_save():
     _smart_todo_access_required()
