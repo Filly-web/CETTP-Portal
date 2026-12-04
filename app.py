@@ -9,7 +9,7 @@ from flask_wtf.csrf import CSRFProtect
 from wtforms import StringField, SelectField, DateField, DecimalField, TextAreaField, SubmitField
 from wtforms.validators import DataRequired, Optional, Length, NumberRange
 from flask_migrate import Migrate
-from sqlalchemy import or_, func, delete, inspect, text, Boolean
+from sqlalchemy import and_, or_, func, delete, inspect, text, Boolean
 from werkzeug.utils import secure_filename
 from werkzeug.security import generate_password_hash, check_password_hash
 from io import BytesIO
@@ -2730,14 +2730,55 @@ def wht_tin_master_add():
 def wht_tin_master_clear_imported():
     if not _tax_required(): return redirect(url_for('home'))
     try:
-        imported = SupplierTINMaster.query.filter(SupplierTINMaster.created_import_batch_id.isnot(None)).all()
-        removed = len(imported)
-        for record in imported: db.session.delete(record)
+        # Use both tracking mechanisms. The batch's added_tins JSON is the
+        # durable source of truth for records created by an upload; the FK-like
+        # column also catches records created after batch tracking was added.
+        import_batches = SupplierTINImportBatch.query.order_by(SupplierTINImportBatch.id.asc()).all()
+        imported_tins = set()
+        batch_ids = {b.id for b in import_batches}
+        for batch in import_batches:
+            try:
+                values = __import__('json').loads(batch.added_tins or '[]')
+                if isinstance(values, list):
+                    imported_tins.update(str(v).strip() for v in values if str(v).strip())
+            except Exception:
+                logger.exception('Unable to read added_tins for Supplier TIN import batch %s', batch.id)
+
+        # Delete records linked to a known batch, including older imported
+        # records whose batch-id column was never backfilled but whose TIN is
+        # explicitly recorded in that batch's added_tins list.
+        imported_conditions = []
+        if batch_ids:
+            imported_conditions.append(SupplierTINMaster.created_import_batch_id.in_(batch_ids))
+        if imported_tins:
+            imported_conditions.append(and_(
+                SupplierTINMaster.tin.in_(imported_tins),
+                SupplierTINMaster.created_import_batch_id.is_(None)
+            ))
+        imported_records = SupplierTINMaster.query.filter(or_(*imported_conditions)).all() if imported_conditions else []
+        removed = len(imported_records)
+        for record in imported_records:
+            db.session.delete(record)
+
+        # Also remove orphaned import-linked records in case their history row
+        # was deleted in an earlier operation. Manually entered rows have NULL
+        # created_import_batch_id and are not included unless their TIN is in
+        # an upload batch's added_tins list.
+        orphan_query = SupplierTINMaster.query.filter(SupplierTINMaster.created_import_batch_id.isnot(None))
+        if batch_ids:
+            orphan_query = orphan_query.filter(~SupplierTINMaster.created_import_batch_id.in_(batch_ids))
+        orphaned = orphan_query.all()
+        for record in orphaned:
+            db.session.delete(record)
+        removed += len(orphaned)
+
         SupplierTINImportBatch.query.delete(synchronize_session=False)
         db.session.commit()
-        flash(f'Cleared {removed} imported Supplier TIN Master record(s) and upload history. Manually added records were retained.', 'success')
+        flash(f'Cleared {removed} imported Supplier TIN Master record(s) and {len(import_batches)} upload batch record(s). Manually added TIN records were retained.', 'success')
     except Exception as exc:
-        db.session.rollback(); flash(f'Unable to clear imported Supplier TIN Master data: {exc}', 'danger')
+        db.session.rollback()
+        logger.exception('Supplier TIN Master imported-data clear failed')
+        flash(f'Unable to clear imported Supplier TIN Master data: {exc}', 'danger')
     return redirect(url_for('wht_tin_home'))
 
 @app.route('/wht-tin/master/batch/<int:batch_id>/delete', methods=['POST'])
