@@ -5442,16 +5442,13 @@ def bank_recon_period(account_id):
     book_count=sum(1 for t in all_txs if t.source_type in ("GL","CASHBOOK"))
     matched_count=sum(1 for t in all_txs if t.match_status=="Matched")
     unmatched_count=sum(1 for t in all_txs if t.match_status not in ("Matched","Resolved"))
-    page_size=10
-    def _page_number(value):
-        try: return max(1,int(value or 1))
-        except (TypeError,ValueError): return 1
-    tx_page=_page_number(request.args.get("page")); exception_page=_page_number(request.args.get("exceptions_page"))
-    tx_pages=max(1,(len(filtered_txs)+page_size-1)//page_size)
-    exception_pages=max(1,(len(exceptions_all)+page_size-1)//page_size)
-    tx_page=min(tx_page,tx_pages); exception_page=min(exception_page,exception_pages)
-    page_txs=filtered_txs[(tx_page-1)*page_size:tx_page*page_size]
-    page_exceptions=exceptions_all[(exception_page-1)*page_size:exception_page*page_size]
+    # Render the complete selected transaction and exception lists in scrollable
+    # containers. This removes page navigation and prevents users missing rows.
+    page_size=10  # retained for template/backward compatibility only
+    tx_page=1; exception_page=1
+    tx_pages=1; exception_pages=1
+    page_txs=filtered_txs
+    page_exceptions=exceptions_all
     manual_match_txs=all_txs+[t for t in carryforward_open if t.period_id != period.id]
     return render_template("bank_recon_period.html",account=account,period=period,txs=page_txs,all_txs=all_txs,
         exceptions=page_exceptions,matches=matches,matched_groups=matched_groups,carryforward_open=carryforward_open,manual_match_txs=manual_match_txs,
