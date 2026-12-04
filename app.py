@@ -5242,7 +5242,7 @@ def _bank_recon_import_rows(period, source_type, filename, rows, is_opening_item
       "description":["Transaction Description","Description","Narration","Narrative","Batch Name","Supplier / Customer Name","Details","Particulars","Transaction Details","Remarks","Transaction Particulars","Payment Details","Beneficiary","Payer","Payee","Transaction Narrative"],
       "debit":["Debit","Dr","Debit Amount","Debit (TZS)","Debit Amount (TZS)","DR Amount","Withdrawal","Withdrawals","Paid Out","Payment","Money Out"],
       "credit":["Credit","Cr","Credit Amount","Credit (TZS)","Credit Amount (TZS)","CR Amount","Deposit","Deposits","Paid In","Receipt","Money In"],
-      "amount":["Amount","Accounted Amount","AccountedAmount","Transaction Amount","Local Amount","LCY Amount","Net Amount","Value","Txn Amount","Trans Amount"],
+      "amount":["Amount","Signed Amount","SignedAmount","Accounted Amount","AccountedAmount","Transaction Amount","Local Amount","LCY Amount","Net Amount","Value","Txn Amount","Trans Amount"],
       "balance":["Running Balance","Balance","Closing Balance","Available Balance","Ledger Balance","Book Balance"],
       "currency":["Currency"],
     }
@@ -5324,6 +5324,62 @@ def bank_recon_account_add():
             gl_account_code=request.form.get("gl_account_code","").strip()))
         db.session.commit(); flash("Account added.","success")
     return redirect(url_for("bank_recon_home"))
+
+@app.route("/bank-reconciliation/opening-items-template/<source_type>")
+def bank_recon_opening_items_template(source_type):
+    """Download a source-specific Excel template for first-time opening items."""
+    _bank_recon_access()
+    source_type=source_type.upper()
+    if source_type not in ("BANK", "GL", "CASHBOOK"):
+        abort(404)
+    wb=Workbook()
+    ws=wb.active
+    ws.title="Opening Outstanding Items"
+    headers=["Transaction Date","Reference Number","Cheque Number","Transaction Description","Counterparty","Debit","Credit","Signed Amount","Currency","Running Balance"]
+    ws.append(headers)
+    ws.freeze_panes="A2"
+    ws.auto_filter.ref=f"A1:J501"
+    header_fill=PatternFill("solid", fgColor="17365D")
+    for cell in ws[1]:
+        cell.font=Font(bold=True,color="FFFFFF")
+        cell.fill=header_fill
+        cell.alignment=Alignment(horizontal="center",vertical="center",wrap_text=True)
+    widths=[19,23,18,42,28,18,18,20,14,20]
+    for i,width in enumerate(widths,1): ws.column_dimensions[get_column_letter(i)].width=width
+    for row in range(2,502):
+        ws.cell(row,1).number_format="DD-MMM-YYYY"
+        for col in (6,7,8,10): ws.cell(row,col).number_format='#,##0.00;[Red](#,##0.00);-'
+    ws.row_dimensions[1].height=32
+    info=wb.create_sheet("Instructions")
+    info.append(["CETTP – FIRST-TIME OPENING OUTSTANDING ITEMS"])
+    info.append([f"Source selected for this template: {source_type}"])
+    info.append(["Purpose","Load prior-period transactions that were still unresolved at the start of the reconciliation period."])
+    info.append(["1. Transaction Date","Enter the original transaction date, not the date of import. Use an Excel date or DD-MMM-YYYY (e.g. 03-Nov-2026)."])
+    info.append(["2. Source","This workbook is specific to the source shown above. Choose the same source in CETTP when uploading it."])
+    info.append(["3. Debit / Credit","Enter amounts in the appropriate Debit or Credit column. Do not enter both for one transaction."])
+    if source_type=="BANK":
+        info.append(["4. Signed Amount (recommended)","Optional. If used, enter bank credits as positive and bank debits as negative. If blank, CETTP calculates Credit minus Debit."])
+    elif source_type=="GL":
+        info.append(["4. Signed Amount (recommended)","For a bank GL asset account, enter GL debits as positive and GL credits as negative. If blank, CETTP calculates Credit minus Debit; therefore use Signed Amount where the GL sign convention requires it."])
+    else:
+        info.append(["4. Signed Amount (recommended)","Enter receipts/inflows as positive and payments/outflows as negative. If blank, CETTP calculates Credit minus Debit."])
+    info.append(["5. Reference / Description","Provide the original bank reference, journal/document number, cheque number, narration and counterparty where available. These improve matching."])
+    info.append(["6. Currency","Use the transaction currency, e.g. TZS, USD or EUR. Defaults to TZS if left blank."])
+    info.append(["7. Running Balance","Optional. Enter only where available in the original source statement/report."])
+    info.append(["8. No sample transactions","The data sheet is intentionally blank. Do not add totals, opening/closing balance rows or sample lines."])
+    info.append(["9. Upload","In CETTP open the relevant account and reconciliation month, select Import Transactions, choose this source, tick Import as opening outstanding items, and upload the workbook."])
+    info.column_dimensions["A"].width=34
+    info.column_dimensions["B"].width=112
+    for row in info.iter_rows():
+        for cell in row:
+            cell.alignment=Alignment(vertical="top",wrap_text=True)
+    info["A1"].font=Font(bold=True,size=14,color="17365D")
+    info.merge_cells("A1:B1")
+    for cell in info[2]: cell.font=Font(bold=True,color="008000")
+    for r in range(3,info.max_row+1): info.row_dimensions[r].height=32
+    out=BytesIO(); wb.save(out); out.seek(0)
+    return send_file(out,mimetype="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",as_attachment=True,download_name=f"CETTP_{source_type}_Opening_Outstanding_Items_Template.xlsx")
+
 
 @app.route("/bank-reconciliation/account/<int:account_id>/period", methods=["GET","POST"])
 def bank_recon_period(account_id):
@@ -5524,11 +5580,13 @@ def bank_recon_match(period_id):
             continue
         score,delta,g,reason,ref_match=best
         match=BankReconMatch(period_id=period.id,method="Intelligent score: "+reason,
-            confidence=("High Confidence" if score>=90 else "Medium Confidence" if score>=75 else "Needs Review"),
+            confidence=("High Confidence" if score>=90 else "Medium Confidence" if score>=75 else "Auto Matched 60%+"),
             amount=abs(_Decimal(str(b.amount))),created_by=session.get("actor_name"))
         db.session.add(match); db.session.flush()
         db.session.add_all([BankReconMatchItem(match_id=match.id,transaction_id=b.id),BankReconMatchItem(match_id=match.id,transaction_id=g.id)])
-        if score>=82 and len(tied)==1:
+        # Automatically confirm a unique best candidate at 60% or above.
+        # Ambiguous candidates are intercepted above and remain pending review.
+        if score>=60 and len(tied)==1:
             b.match_status="Matched"; g.match_status="Matched"
         else:
             b.match_status="Pending Review"; g.match_status="Pending Review"; proposed+=1
@@ -5881,25 +5939,42 @@ def bank_recon_export(period_id):
     ws.append(["Closing outstanding – Cashbook/GL signed amount",float(sum((_Decimal(str(t.amount or 0)) for t in closing_lines if t.source_type in ("GL","CASHBOOK")),_Decimal("0.00")))])
     ws.freeze_panes="A8"; ws.column_dimensions['A'].width=58; ws.column_dimensions['B'].width=28
 
-    # Dedicated confirmed matched report: bank lines are listed first, followed by the related Cashbook/GL lines.
+    # Dedicated matched report: explicitly show gross amount and debit/credit on BOTH sides.
+    def _export_side_amounts(t):
+        if not t: return (None,None,None)
+        debit=_Decimal(str(t.debit or 0)); credit=_Decimal(str(t.credit or 0))
+        signed=_Decimal(str(t.amount or 0))
+        if debit==0 and credit==0 and signed!=0:
+            # Bank signed amount is credit less debit; GL/Cashbook is debit less credit.
+            if t.source_type=="BANK":
+                if signed<0: debit=abs(signed)
+                else: credit=abs(signed)
+            else:
+                if signed>0: debit=abs(signed)
+                else: credit=abs(signed)
+        return (float(abs(signed)),float(debit),float(credit))
+
     matched_ws=wb.create_sheet("Matched Transactions")
-    matched_ws.append(["Match ID","Bank Date","Bank Reference","Bank Cheque No.","Bank Debit","Bank Credit","Bank Narration","Bank Counterparty","GL / Cashbook Date","GL / Cashbook Reference","GL / Cashbook Cheque No.","GL / Cashbook Debit","GL / Cashbook Credit","GL / Cashbook Narration","GL / Cashbook Counterparty","Matching Criteria Applied","Confidence","Matching Date","Status"])
+    matched_ws.append(["Match ID","Bank Date","Bank Reference","Bank Cheque No.","Bank Description / Narration","Bank Counterparty","Bank Amount","Bank Debit","Bank Credit","GL / Cashbook Date","GL / Cashbook Reference","GL / Cashbook Cheque No.","GL / Cashbook Description / Narration","GL / Cashbook Counterparty","GL / Cashbook Amount","GL / Cashbook Debit","GL / Cashbook Credit","Matching Criteria Applied","Confidence","Matching Date","Status"])
     for m in BankReconMatch.query.filter_by(period_id=p.id).order_by(BankReconMatch.created_at).all():
         members=[BankReconTransaction.query.get(i.transaction_id) for i in BankReconMatchItem.query.filter_by(match_id=m.id).all()]
         members=[t for t in members if t]
         bs=sorted([t for t in members if t.source_type=="BANK"],key=lambda t:(t.transaction_date,t.id))
         cs=sorted([t for t in members if t.source_type in ("GL","CASHBOOK")],key=lambda t:(t.transaction_date,t.id))
         match_status="Matched" if members and all(x.match_status=="Matched" for x in members) else "Pending Review"
-        # One row per bank/book pair; preserve all legs for grouped one-to-many matches.
-        for i in range(max(len(bs),len(cs))):
-            b=bs[i] if i<len(bs) else None; c=cs[i] if i<len(cs) else None
+        # Repeat the bank side for grouped matches so every corresponding GL leg is visible.
+        rows=max(len(bs),len(cs))
+        for i in range(rows):
+            b=bs[min(i,len(bs)-1)] if bs else None
+            c=cs[min(i,len(cs)-1)] if cs else None
+            ba,bd,bc=_export_side_amounts(b); ga,gd,gc=_export_side_amounts(c)
             matched_ws.append([m.id,b.transaction_date if b else None,b.reference if b else None,b.cheque_number if b else None,
-                float(b.debit or 0) if b else None,float(b.credit or 0) if b else None,b.description if b else None,b.counterparty if b else None,
+                b.description if b else None,b.counterparty if b else None,ba,bd,bc,
                 c.transaction_date if c else None,c.reference if c else None,c.cheque_number if c else None,
-                float(c.debit or 0) if c else None,float(c.credit or 0) if c else None,c.description if c else None,c.counterparty if c else None,
+                c.description if c else None,c.counterparty if c else None,ga,gd,gc,
                 m.method,m.confidence,m.created_at,match_status])
     matched_ws.freeze_panes="A2"; matched_ws.auto_filter.ref=matched_ws.dimensions
-    for col,width in {"A":12,"B":16,"C":22,"D":18,"E":16,"F":16,"G":42,"H":26,"I":18,"J":24,"K":20,"L":16,"M":16,"N":42,"O":26,"P":62,"Q":18,"R":22,"S":18}.items(): matched_ws.column_dimensions[col].width=width
+    for col,width in {"A":12,"B":16,"C":22,"D":18,"E":48,"F":26,"G":18,"H":16,"I":16,"J":18,"K":24,"L":20,"M":48,"N":26,"O":18,"P":18,"Q":18,"R":62,"S":20,"T":22,"U":18}.items(): matched_ws.column_dimensions[col].width=width
 
     # Outstanding schedule includes carried-forward items from earlier months, not only current-period imports.
     outstanding_ws=wb.create_sheet("Outstanding Aging")
@@ -5926,7 +6001,7 @@ def bank_recon_export(period_id):
 
     # Main audit schedule: bank statement line is always shown first, followed by its GL/Cashbook counterpart.
     pair=wb.create_sheet("Bank vs GL Matching")
-    pair.append(["Match Group","Line","Bank Date","Bank Reference","Bank Description","Bank Debit","Bank Credit","GL Date","GL Reference","GL Description","GL Debit","GL Credit","Match Method","Confidence / Status"])
+    pair.append(["Match Group","Line","Bank Date","Bank Reference","Bank Description","Bank Amount","Bank Debit","Bank Credit","GL Date","GL Reference","GL Description","GL Amount","GL Debit","GL Credit","Match Method","Confidence / Status"])
     match_items=BankReconMatchItem.query.all()
     item_tx={i.transaction_id:i.match_id for i in match_items}
     match_by_id={m.id:m for m in BankReconMatch.query.filter_by(period_id=p.id).all()}
@@ -5937,11 +6012,10 @@ def bank_recon_export(period_id):
             grouped.setdefault(mid,[]).append(t)
     emitted=set()
     def _add_pair_row(group_label, line_label, b=None, g=None, method="", confidence=""):
+        ba,bd,bc=_export_side_amounts(b); ga,gd,gc=_export_side_amounts(g)
         pair.append([group_label,line_label,
-            b.transaction_date if b else None,b.reference if b else None,b.description if b else None,
-            float(b.debit or 0) if b else None,float(b.credit or 0) if b else None,
-            g.transaction_date if g else None,g.reference if g else None,g.description if g else None,
-            float(g.debit or 0) if g else None,float(g.credit or 0) if g else None,method,confidence])
+            b.transaction_date if b else None,b.reference if b else None,b.description if b else None,ba,bd,bc,
+            g.transaction_date if g else None,g.reference if g else None,g.description if g else None,ga,gd,gc,method,confidence])
     for mid, members in sorted(grouped.items()):
         m=match_by_id[mid]
         b_rows=sorted([t for t in members if t.source_type=="BANK"],key=lambda t:(t.transaction_date,t.id))
@@ -5965,7 +6039,7 @@ def bank_recon_export(period_id):
         if t.source_type=="BANK": _add_pair_row("UNMATCHED","Bank statement – no GL match",t,None,"",t.match_status)
         else: _add_pair_row("UNMATCHED","GL/Cashbook – no bank match",None,t,"",t.match_status)
     pair.freeze_panes="A2"; pair.auto_filter.ref=pair.dimensions
-    for col,width in {'A':16,'B':27,'C':14,'D':22,'E':48,'F':16,'G':16,'H':14,'I':22,'J':48,'K':16,'L':16,'M':58,'N':22}.items(): pair.column_dimensions[col].width=width
+    for col,width in {'A':16,'B':27,'C':14,'D':22,'E':48,'F':18,'G':16,'H':16,'I':14,'J':22,'K':48,'L':18,'M':16,'N':16,'O':58,'P':22}.items(): pair.column_dimensions[col].width=width
 
     inc=wb.create_sheet("Included Recon Items")
     inc.append(["Category","Bank / GL Date","Source","Reference","Description","Signed Amount","Review Status","Explanation / Evidence"])
