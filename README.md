@@ -159,3 +159,7 @@ The Tax Compliance Workspace includes an Investment WHT Credits register for ban
 - Imports support `.xlsx` and `.csv` with standard-header detection for bank, GL and cashbook rows. Imports are period-specific and stored in new `bank_recon_*` tables.
 - Existing production tables and records are not dropped or truncated. New tables are created with SQLAlchemy `checkfirst` startup schema handling.
 - See `README_V3_9_0_DEPLOYMENT.md` and `migrations/V3_9_0_bank_reconciliation_additive.sql`.
+
+## V3.12.18 — Twice-daily Tax Compliance Status Digest
+
+A separate `daily_status_digest.py` runner consolidates overdue and five-day tax return/manual deadlines, cancellation/endorsement case aging, pending cancellation tracker items, pending EFD requests, and investment WHT maturity/filing follow-ups into one concise status email. Configure it as a Render Cron Job at `0 5,14 * * *` UTC to deliver at 08:00 and 17:00 EAT. See `V3_12_18_DAILY_TAX_STATUS_DIGEST.md`.

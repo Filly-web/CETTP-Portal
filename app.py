@@ -376,7 +376,7 @@ class TaxDeadline(db.Model):
     id = db.Column(db.Integer, primary_key=True)
     obligation = db.Column(db.String(140), nullable=False, index=True)
     tax_type = db.Column(db.String(40), nullable=False, index=True)
-    activity = db.Column(db.String(20), nullable=False, default="Filing")  # Filing / Payment
+    activity = db.Column(db.String(100), nullable=False, default="Filing")  # Filing / Payment or descriptive activity
     period = db.Column(db.String(30), nullable=False, index=True)
     due_date = db.Column(db.Date, nullable=False, index=True)
     assigned_to = db.Column(db.String(120))
@@ -6643,6 +6643,19 @@ def _ensure_cettp_schema():
                 "Refusing automatic table creation; verify DATABASE_URL before deployment."
             )
         db.create_all()  # SQLAlchemy checkfirst creates missing tables only.
+        # Widen the Tax Calendar activity column for descriptive tasks such as
+        # "Response to audit findings". PostgreSQL enforces VARCHAR limits, so
+        # changing only the model is insufficient for existing Render databases.
+        if db.engine.dialect.name == "postgresql" and "tax_deadline" in set(inspect(db.engine).get_table_names()):
+            tax_cols = {c["name"]: c for c in inspect(db.engine).get_columns("tax_deadline")}
+            activity_type = tax_cols.get("activity", {}).get("type")
+            activity_length = getattr(activity_type, "length", None)
+            if activity_length is not None and activity_length < 100:
+                with db.engine.begin() as conn:
+                    conn.execute(text(
+                        "ALTER TABLE tax_deadline ALTER COLUMN activity TYPE VARCHAR(100)"
+                    ))
+                logger.info("Tax Calendar activity column widened from VARCHAR(%s) to VARCHAR(100)", activity_length)
         # Additive reconciliation metadata migration; never drops or rewrites existing rows.
         if "bank_recon_transactions" in set(inspect(db.engine).get_table_names()):
             cols={c["name"] for c in inspect(db.engine).get_columns("bank_recon_transactions")}
