@@ -70,6 +70,29 @@ STATUSES = [
 TYPES = [("Cancellation", "Policy Cancellation"), ("Endorsement", "Policy Endorsement")]
 TRA_STATUSES = ["Not Submitted", "Pending", "Approved", "Rejected", "Not Applicable"]
 
+class SmartTodoTask(db.Model):
+    __tablename__ = "smart_todo_tasks"
+    id = db.Column(db.Integer, primary_key=True)
+    user_id = db.Column(db.Integer, db.ForeignKey("cettp_users.id"), nullable=False, index=True)
+    task_text = db.Column(db.String(500), nullable=False)
+    priority = db.Column(db.String(10), nullable=False, default="Medium")
+    planned_date = db.Column(db.Date, nullable=False, default=date.today, index=True)
+    due_time = db.Column(db.String(5))
+    status = db.Column(db.String(20), nullable=False, default="Pending", index=True)
+    created_at = db.Column(db.DateTime, nullable=False, default=datetime.utcnow)
+    completed_at = db.Column(db.DateTime)
+    last_reminded_at = db.Column(db.DateTime)
+    reminder_count = db.Column(db.Integer, nullable=False, default=0)
+    carry_forward_count = db.Column(db.Integer, nullable=False, default=0)
+
+
+class SmartTodoDayName(db.Model):
+    __tablename__ = "smart_todo_day_names"
+    id = db.Column(db.Integer, primary_key=True)
+    weekday = db.Column(db.Integer, nullable=False, unique=True)  # Monday=0
+    nickname = db.Column(db.String(60), nullable=False)
+
+
 class Case(db.Model):
     id = db.Column(db.Integer, primary_key=True)
     reference = db.Column(db.String(30), unique=True, nullable=False, index=True)
@@ -1018,6 +1041,100 @@ def _notify_initiator(case, event_key, title, message):
                 title=title[:180], message=message, event_key=event_key[:80]))
     except Exception:
         logger.exception("Could not create initiator notification for %s", case.reference)
+
+
+def _smart_todo_access_required():
+    if session.get("role") != "tax" or not session.get("user_id"):
+        abort(403)
+
+
+def _smart_todo_day_names():
+    defaults = {0: "Mapambano", 1: "Canuth", 2: "Winning Wednesday",
+                3: "Thunder Thursday", 4: "Focus Friday", 5: "Reset Saturday",
+                6: "Sunday Reflection"}
+    try:
+        saved = {row.weekday: row.nickname for row in SmartTodoDayName.query.all()}
+        defaults.update(saved)
+    except Exception:
+        pass
+    return defaults
+
+
+@app.route("/smart-to-do", methods=["GET", "POST"])
+def smart_todo():
+    _smart_todo_access_required()
+    user_id = session["user_id"]
+    today = datetime.now(ZoneInfo("Africa/Dar_es_Salaam")).date()
+    if request.method == "POST":
+        task_text = request.form.get("task_text", "").strip()
+        priority = request.form.get("priority", "Medium")
+        due_time = request.form.get("due_time", "").strip()
+        if not task_text:
+            flash("Enter a task description.", "danger")
+        elif priority not in ("High", "Medium", "Low"):
+            flash("Select a valid priority.", "danger")
+        else:
+            task = SmartTodoTask(user_id=user_id, task_text=task_text[:500], priority=priority,
+                                 planned_date=today, due_time=due_time or None)
+            db.session.add(task)
+            db.session.commit()
+            flash("Task added to your daily plan.", "success")
+        return redirect(url_for("smart_todo"))
+    tasks = SmartTodoTask.query.filter_by(user_id=user_id).filter(
+        or_(SmartTodoTask.status == "Pending",
+            and_(SmartTodoTask.planned_date == today, SmartTodoTask.status == "Completed"))
+    ).order_by(SmartTodoTask.status.desc(), SmartTodoTask.priority.asc(),
+               SmartTodoTask.planned_date.asc(), SmartTodoTask.created_at.asc()).all()
+    day_names = _smart_todo_day_names()
+    nickname = day_names.get(today.weekday(), today.strftime("%A"))
+    completed_today = SmartTodoTask.query.filter_by(user_id=user_id, status="Completed").filter(
+        func.date(SmartTodoTask.completed_at) == today).count()
+    pending_count = sum(1 for t in tasks if t.status == "Pending")
+    total_today = SmartTodoTask.query.filter_by(user_id=user_id, planned_date=today).count()
+    return render_template("smart_todo.html", tasks=tasks, today=today, nickname=nickname,
+                           completed_today=completed_today, pending_count=pending_count,
+                           total_today=total_today, day_names=day_names)
+
+
+@app.route("/smart-to-do/<int:task_id>/complete", methods=["POST"])
+def smart_todo_complete(task_id):
+    _smart_todo_access_required()
+    task = SmartTodoTask.query.filter_by(id=task_id, user_id=session["user_id"]).first_or_404()
+    if task.status != "Completed":
+        task.status = "Completed"
+        task.completed_at = datetime.utcnow()
+        db.session.commit()
+        flash("Task marked as completed. Its reminders have stopped.", "success")
+    return redirect(url_for("smart_todo"))
+
+
+@app.route("/smart-to-do/<int:task_id>/carry-forward", methods=["POST"])
+def smart_todo_carry_forward(task_id):
+    _smart_todo_access_required()
+    task = SmartTodoTask.query.filter_by(id=task_id, user_id=session["user_id"], status="Pending").first_or_404()
+    task.planned_date = datetime.now(ZoneInfo("Africa/Dar_es_Salaam")).date()
+    task.carry_forward_count = (task.carry_forward_count or 0) + 1
+    db.session.commit()
+    flash("Pending task carried into today's list. Reminder cycle continues.", "info")
+    return redirect(url_for("smart_todo"))
+
+
+@app.route("/smart-to-do/day-names", methods=["POST"])
+def smart_todo_day_names_save():
+    _smart_todo_access_required()
+    if not session.get("is_admin"):
+        abort(403)
+    for weekday in range(7):
+        nickname = request.form.get(f"day_{weekday}", "").strip()[:60]
+        if nickname:
+            row = SmartTodoDayName.query.filter_by(weekday=weekday).first()
+            if row:
+                row.nickname = nickname
+            else:
+                db.session.add(SmartTodoDayName(weekday=weekday, nickname=nickname))
+    db.session.commit()
+    flash("Daily nicknames updated.", "success")
+    return redirect(url_for("smart_todo"))
 
 
 @app.route("/")

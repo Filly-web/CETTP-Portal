@@ -1,0 +1,41 @@
+{% extends "base.html" %}
+{% block title %}Smart to Do List | CETTP{% endblock %}
+{% block content %}
+<div class="d-flex flex-wrap justify-content-between align-items-start gap-3 mb-4">
+ <div><span class="banner-tag">PERSONAL DAILY PLANNER</span><h2 class="mb-1">Smart to Do List</h2><p class="text-muted mb-0">{{ today.strftime('%A, %d %B %Y') }} · <strong>{{ nickname }}</strong></p></div>
+ <div class="text-end small text-muted">Automatic reminders every 2 hours<br>until each pending task is completed</div>
+</div>
+<div class="row g-3 mb-4">
+ <div class="col-md-4"><div class="card border-0 shadow-sm"><div class="card-body"><div class="text-muted small">Planned today</div><div class="fs-2 fw-semibold">{{ total_today }}</div></div></div></div>
+ <div class="col-md-4"><div class="card border-0 shadow-sm"><div class="card-body"><div class="text-muted small">Completed today</div><div class="fs-2 fw-semibold text-success">{{ completed_today }}</div></div></div></div>
+ <div class="col-md-4"><div class="card border-0 shadow-sm"><div class="card-body"><div class="text-muted small">Pending (including carried forward)</div><div class="fs-2 fw-semibold text-warning">{{ pending_count }}</div></div></div></div>
+</div>
+<div class="row g-4">
+ <div class="col-lg-4">
+  <div class="card border-0 shadow-sm"><div class="card-body">
+   <h5 class="mb-3">Plan an activity</h5>
+   <form method="post"><input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+    <div class="mb-3"><label class="form-label">Task description</label><textarea class="form-control" name="task_text" rows="3" maxlength="500" required placeholder="What do you intend to accomplish today?"></textarea></div>
+    <div class="mb-3"><label class="form-label">Priority</label><select class="form-select" name="priority"><option>High</option><option selected>Medium</option><option>Low</option></select></div>
+    <div class="mb-3"><label class="form-label">Expected completion time (optional)</label><input class="form-control" type="time" name="due_time"></div>
+    <button class="btn btn-primary w-100" type="submit"><i class="bi bi-plus-lg me-1"></i>Add to today's list</button>
+   </form>
+  </div></div>
+  {% if session.get('is_admin') %}
+  <div class="card border-0 shadow-sm mt-4"><div class="card-body"><h5 class="mb-3">Manage daily nicknames</h5><form method="post" action="{{ url_for('smart_todo_day_names_save') }}"><input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+   {% for day, label in [('Monday',0),('Tuesday',1),('Wednesday',2),('Thursday',3),('Friday',4),('Saturday',5),('Sunday',6)] %}<div class="mb-2"><label class="form-label small">{{ day }}</label><input class="form-control form-control-sm" name="day_{{ label }}" value="{{ day_names[label] }}" maxlength="60"></div>{% endfor %}
+   <button class="btn btn-outline-primary btn-sm w-100 mt-2" type="submit">Save day names</button></form></div></div>
+  {% endif %}
+ </div>
+ <div class="col-lg-8">
+  <div class="card border-0 shadow-sm"><div class="card-body"><div class="d-flex justify-content-between align-items-center mb-3"><h5 class="mb-0">Your activities</h5><span class="badge text-bg-light">{{ tasks|length }} tasks</span></div>
+   {% if tasks %}<div class="list-group list-group-flush">
+    {% for task in tasks %}<div class="list-group-item px-0 py-3"><div class="d-flex flex-wrap justify-content-between gap-2"><div class="flex-grow-1">
+      <div class="d-flex align-items-center gap-2 flex-wrap"><strong class="{{ 'text-decoration-line-through text-muted' if task.status == 'Completed' else '' }}">{{ task.task_text }}</strong><span class="badge {{ 'text-bg-danger' if task.priority == 'High' else ('text-bg-warning' if task.priority == 'Medium' else 'text-bg-secondary') }}">{{ task.priority }}</span>{% if task.status == 'Completed' %}<span class="badge text-bg-success">Completed</span>{% else %}<span class="badge text-bg-warning">Pending</span>{% endif %}</div>
+      <div class="small text-muted mt-1">Planned: {{ task.planned_date.strftime('%d %b %Y') }}{% if task.due_time %} · Due {{ task.due_time }}{% endif %}{% if task.carry_forward_count %} · Carried forward {{ task.carry_forward_count }} time(s){% endif %}{% if task.reminder_count %} · Reminders sent: {{ task.reminder_count }}{% endif %}</div>
+     </div>{% if task.status != 'Completed' %}<div class="d-flex gap-2"><form method="post" action="{{ url_for('smart_todo_complete', task_id=task.id) }}"><input type="hidden" name="csrf_token" value="{{ csrf_token() }}"><button class="btn btn-sm btn-success" type="submit">Complete</button></form><form method="post" action="{{ url_for('smart_todo_carry_forward', task_id=task.id) }}"><input type="hidden" name="csrf_token" value="{{ csrf_token() }}"><button class="btn btn-sm btn-outline-secondary" type="submit">Carry forward</button></form></div>{% endif %}</div></div>{% endfor %}
+   </div>{% else %}<div class="text-center py-5 text-muted"><i class="bi bi-calendar2-check fs-1 d-block mb-2"></i><strong>No activities planned yet</strong><p class="mb-0">Add your first task to get your day started.</p></div>{% endif %}
+  </div></div>
+ </div>
+</div>
+{% endblock %}
