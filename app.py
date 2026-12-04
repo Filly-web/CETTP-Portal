@@ -3280,11 +3280,154 @@ def _digital_invoice_payload(form):
     return data
 
 
+def _general_insurance_invoice_payload(form):
+    fields = ["insured_name", "postal_address", "city", "country", "customer_id", "vrn",
+              "reference", "agent", "cover_type", "debit_note", "policy_number",
+              "period_from", "period_to"]
+    data = {key: (form.get(key) or "").strip() for key in fields}
+    data["invoice_type"] = "general_insurance"
+    data["prepared_by"] = (session.get("actor_name") or "").strip()
+    data["prepared_date"] = datetime.now().strftime("%d %B %Y")
+    data["captured_date"] = datetime.now().strftime("%d %B %Y")
+    data["vat_rate"] = (form.get("vat_rate") or "").strip()
+    try:
+        data["net_amount"] = Decimal((form.get("net_amount") or "").replace(",", "").strip())
+    except (InvalidOperation, AttributeError):
+        data["net_amount"] = None
+    required = ["insured_name", "postal_address", "city", "country", "customer_id", "vrn",
+                "agent", "cover_type", "debit_note", "policy_number", "period_from",
+                "period_to", "prepared_by"]
+    missing = [key for key in required if not data.get(key)]
+    if missing or data["vat_rate"] not in ("0", "18") or data["net_amount"] is None or data["net_amount"] <= 0:
+        raise ValueError("Complete all highlighted General Insurance fields, select VAT 0% or 18%, and enter a valid net premium amount.")
+    try:
+        from datetime import date
+        date.fromisoformat(data["period_from"])
+        date.fromisoformat(data["period_to"])
+    except ValueError:
+        raise ValueError("Enter valid policy period dates.")
+    if date.fromisoformat(data["period_to"]) < date.fromisoformat(data["period_from"]):
+        raise ValueError("Policy period end date cannot be earlier than its start date.")
+    data["vat_amount"] = (data["net_amount"] * Decimal(data["vat_rate"]) / Decimal("100")).quantize(Decimal("0.01"))
+    data["gross_amount"] = (data["net_amount"] + data["vat_amount"]).quantize(Decimal("0.01"))
+    data["description"] = (f"Being the Premium under Policy {data['policy_number']} for the period "
+                            f"{date.fromisoformat(data['period_from']).strftime('%d %B %Y')} to "
+                            f"{date.fromisoformat(data['period_to']).strftime('%d %B %Y')}")
+    return data
+
+
+def _set_paragraph_text_preserving_first_run(paragraph, value):
+    if paragraph.runs:
+        paragraph.runs[0].text = str(value)
+        for run in paragraph.runs[1:]:
+            run.text = ""
+    else:
+        paragraph.add_run(str(value))
+
+
+def _build_general_insurance_invoice_docx(data):
+    """Fill the user-supplied Gold Voyage General Insurance invoice layout."""
+    from docx import Document
+    from docx.shared import Inches, Pt, RGBColor
+    from docx.enum.text import WD_ALIGN_PARAGRAPH
+    from docx.enum.table import WD_CELL_VERTICAL_ALIGNMENT
+    from pathlib import Path
+    from datetime import date
+    template_path = Path(app.root_path) / "templates" / "general_insurance_tax_invoice_template.docx"
+    doc = Document(str(template_path))
+    def money(v): return f"{Decimal(str(v)):,.2f}"
+    def set_prefix(paragraph, prefix, value):
+        _set_paragraph_text_preserving_first_run(paragraph, prefix + str(value))
+    # Header / insured details. Preserve the labels and original visual layout.
+    for p in doc.paragraphs:
+        t = p.text.strip()
+        if t.startswith("NAME OF INSURED:"):
+            set_prefix(p, "NAME OF INSURED: ", data["insured_name"])
+        elif t.startswith("P O BOX") or t.startswith("P.O BOX"):
+            _set_paragraph_text_preserving_first_run(p, data["postal_address"] + " " + data["city"].upper())
+        elif t == "Tanzania":
+            _set_paragraph_text_preserving_first_run(p, data["country"])
+        elif t.startswith("CUSTIN:"):
+            set_prefix(p, "CUSTIN: ", data["customer_id"])
+        elif t.startswith("VRN:"):
+            set_prefix(p, "VRN: ", data["vrn"])
+        elif t.startswith("Reference:"):
+            set_prefix(p, "Reference: ", data.get("reference") or "—")
+        elif t.startswith("AGENT:"):
+            set_prefix(p, "AGENT: ", data["agent"])
+        elif t.startswith("TYPE OF COVER:"):
+            set_prefix(p, "TYPE OF COVER: ", data["cover_type"])
+        elif t.startswith("Debit") and "T1-" in t:
+            _set_paragraph_text_preserving_first_run(p, "Debit Note Number:\t" + data["debit_note"])
+    table = doc.tables[0]
+    # Description and amount at the top of the premium table.
+    desc_cell = table.rows[0].cells[0]
+    desc_paras = desc_cell.paragraphs
+    if len(desc_paras) > 1:
+        _set_paragraph_text_preserving_first_run(desc_paras[1], data["description"])
+    # Total premium amount.
+    total_cell = table.rows[0].cells[-1]
+    for p in total_cell.paragraphs:
+        if any(ch.isdigit() for ch in p.text):
+            _set_paragraph_text_preserving_first_run(p, money(data["gross_amount"]))
+    # Two premium breakdown blocks in the supplied format.
+    rate = Decimal(str(data["vat_rate"]))
+    for row_index in (1, 2):
+        label_cell = table.rows[row_index].cells[0]
+        for p in label_cell.paragraphs:
+            txt = p.text
+            if "VAT(" in txt:
+                updated = re.sub(r"VAT\(\s*\d+(?:\.\d+)?%?\s*\)", f"VAT({rate}%", txt)
+                # Keep the source's exact label convention (VAT(18%) / VAT(18%)TZS).
+                updated = txt.replace("VAT(18%)", f"VAT({rate}%)")
+                updated = updated.replace("VAT(0%)", f"VAT({rate}%)")
+                if updated != txt: _set_paragraph_text_preserving_first_run(p, updated)
+        amount_cell = table.rows[row_index].cells[-1]
+        amount_cell.text = "\n".join([money(data["net_amount"]), money(data["vat_amount"]), money(data["gross_amount"])])
+        for p in amount_cell.paragraphs:
+            p.alignment = WD_ALIGN_PARAGRAPH.RIGHT
+            for run in p.runs:
+                run.font.color.rgb = RGBColor(0, 0, 0)
+    # Preparer and date; system date is captured automatically by CETTP.
+    prep_cell = table.rows[3].cells[0]
+    if len(prep_cell.paragraphs) > 1:
+        _set_paragraph_text_preserving_first_run(prep_cell.paragraphs[1], data["prepared_by"])
+    for cell in (table.rows[3].cells[1], table.rows[3].cells[2]):
+        for p in cell.paragraphs:
+            if p.text.strip().startswith("Date"):
+                set_prefix(p, "Date ", data["prepared_date"])
+    # Replace highlighted system date placeholder while retaining the signature space.
+    for row in table.rows:
+        for cell in row.cells:
+            for p in cell.paragraphs:
+                if "System Date Captured" in p.text:
+                    _set_paragraph_text_preserving_first_run(p, "System Date Captured: " + data["captured_date"])
+    # Remove all yellow demonstration highlighting from the final invoice.
+    for p in doc.paragraphs:
+        for r in p.runs: r.font.highlight_color = None
+    seen_cells = set()
+    for tbl in doc.tables:
+        for row in tbl.rows:
+            for cell in row.cells:
+                key = id(cell._tc)
+                if key in seen_cells: continue
+                seen_cells.add(key)
+                for p in cell.paragraphs:
+                    for r in p.runs: r.font.highlight_color = None
+    # Retain the attached invoice's page layout, but ensure generated output is compact.
+    for section in doc.sections:
+        section.top_margin = Inches(0.35); section.bottom_margin = Inches(0.3)
+        section.left_margin = Inches(0.35); section.right_margin = Inches(0.35)
+    out = BytesIO(); doc.save(out); out.seek(0)
+    return out.getvalue()
+
 def _money(value):
     return f"{Decimal(value):,.2f}"
 
 
 def _build_digital_invoice_docx(data, invoice_ref=None):
+    if data.get("invoice_type") == "general_insurance":
+        return _build_general_insurance_invoice_docx(data)
     from docx import Document
     from docx.enum.text import WD_COLOR_INDEX
     from pathlib import Path
@@ -3458,12 +3601,14 @@ def _build_processed_digital_invoice_docx(original_data, verification_code, rece
     # The supplied processed-invoice example marks the intended position immediately
     # after "Exchange Rate =1", at the bottom of the tax invoice.
     anchor = next((p for p in doc.paragraphs if "Exchange Rate" in p.text), None)
-    if anchor is None:
-        raise ValueError("The invoice template is missing the Exchange Rate footer anchor for EFD details.")
-
-    p_xml = OxmlElement("w:p")
-    anchor._p.addnext(p_xml)
-    efd_para = Paragraph(p_xml, anchor._parent)
+    if anchor is not None:
+        p_xml = OxmlElement("w:p")
+        anchor._p.addnext(p_xml)
+        efd_para = Paragraph(p_xml, anchor._parent)
+    else:
+        # General Insurance's supplied layout ends with a bank-details table rather than
+        # the Medical template's Exchange Rate paragraph. Append the same EFD block below it.
+        efd_para = doc.add_paragraph()
     efd_para.alignment = WD_ALIGN_PARAGRAPH.CENTER
     efd_para.paragraph_format.space_before = Pt(1)
     efd_para.paragraph_format.space_after = Pt(0)
@@ -3495,17 +3640,29 @@ def efd_request_digital_form():
     return render_template("efd_request_digital_form.html", actor_name=session.get("actor_name", ""))
 
 
+@app.route("/efd-requests/digital/general/new", methods=["GET"])
+def efd_request_digital_general_form():
+    if session.get("role") != "initiator":
+        return redirect(url_for("home"))
+    return render_template("efd_request_digital_general_form.html", actor_name=session.get("actor_name", ""))
+
+
 @app.route("/efd-requests/digital/preview", methods=["POST"])
 def efd_request_digital_preview():
     if session.get("role") != "initiator": abort(403)
     try:
-        data = _digital_invoice_payload(request.form)
+        invoice_type = (request.form.get("invoice_type") or "medical").strip().lower()
+        data = (_general_insurance_invoice_payload(request.form) if invoice_type == "general_insurance"
+                else _digital_invoice_payload(request.form))
+        data["invoice_type"] = "general_insurance" if invoice_type == "general_insurance" else "medical"
     except ValueError as exc:
         flash(str(exc), "warning")
-        return redirect(url_for("efd_request_new"))
+        if (request.form.get("invoice_type") or "medical").strip().lower() == "general_insurance":
+            return redirect(url_for("efd_request_digital_general_form"))
+        return redirect(url_for("efd_request_digital_form"))
     import json, base64
     session["digital_invoice_draft"] = {k: str(v) if isinstance(v, Decimal) else v for k, v in data.items()}
-    return render_template("digital_invoice_preview.html", data=data)
+    return render_template("digital_invoice_preview.html", data=data, invoice_type=data.get("invoice_type", "medical"))
 
 
 @app.route("/efd-requests/digital/preview.docx")
@@ -3515,8 +3672,10 @@ def efd_request_digital_preview_docx():
     data = session.get("digital_invoice_draft")
     if not data: abort(404)
     for key in ("net_amount", "vat_amount", "gross_amount"): data[key] = Decimal(data[key])
+    preview_name = ("General_Insurance_Tax_Invoice_Preview.docx" if data.get("invoice_type") == "general_insurance"
+                    else "Medical_Digital_Tax_Invoice_Preview.docx")
     return send_file(BytesIO(_build_digital_invoice_docx(data)), as_attachment=True,
-                     download_name="Digital_Tax_Invoice_Preview.docx",
+                     download_name=preview_name,
                      mimetype="application/vnd.openxmlformats-officedocument.wordprocessingml.document")
 
 
@@ -3531,7 +3690,7 @@ def efd_request_digital_submit():
     email = _initiator_email()
     item = EFDInvoiceRequest(reference=_efd_request_ref(), requester_email=email,
         requester_name=session.get("actor_name", email), supplier_name=data["insured_name"],
-        purpose=data["description"], original_filename="Digital_Tax_Invoice.docx",
+        purpose=data.get("description") or data.get("cover_type") or "Digital Tax Invoice", original_filename=("General_Insurance_Tax_Invoice.docx" if data.get("invoice_type") == "general_insurance" else "Medical_Digital_Tax_Invoice.docx"),
         original_file_data=generated, status="Draft")
     db.session.add(item); db.session.flush()
     db.session.add(DigitalTaxInvoice(request_id=item.id, invoice_data=json.dumps({k: str(v) if isinstance(v, Decimal) else v for k,v in data.items()}), vat_rate=data["vat_rate"]))

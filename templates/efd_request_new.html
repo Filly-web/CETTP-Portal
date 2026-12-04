@@ -1,17 +1,20 @@
 {% extends 'base.html' %}{% block title %}New EFD Invoice Request{% endblock %}{% block content %}
 <div class="container-fluid py-3">
-  <div class="mb-4"><h2>New EFD Invoice Request</h2><p class="text-muted mb-0">Choose how you want to prepare the invoice for Tax Compliance processing.</p></div>
+  <div class="mb-4"><h2>New EFD Invoice Request</h2><p class="text-muted mb-0">Choose the insurance business type to prepare the correct digital tax invoice. Both options follow the same review and Tax Compliance processing workflow.</p></div>
   <div class="row g-3">
-    <div class="col-lg-6"><div class="card h-100 shadow-sm border-primary"><div class="card-body d-flex flex-column p-4">
-      <div class="d-flex align-items-center gap-2 mb-3"><span class="badge bg-primary">Option 1</span><span class="badge bg-light text-primary">Recommended</span></div>
-      <h4>Digital Invoice</h4><p class="text-muted">Complete the invoice details directly in CETTP. Select the VAT rate, calculate the premium automatically, preview the Word invoice and submit it for processing.</p>
-      <ul class="small text-muted"><li>Guided digital form</li><li>VAT selection: 0% or 18%</li><li>Automatic calculations and Word preview</li><li>Initiator details captured from CETTP</li></ul>
-      <div class="mt-auto"><a class="btn btn-primary" href="{{ url_for('efd_request_digital_form') }}">Create Digital Invoice</a></div>
+    <div class="col-lg-4"><div class="card h-100 shadow-sm border-primary"><div class="card-body d-flex flex-column p-4">
+      <span class="badge bg-primary align-self-start mb-3">Medical</span><h4>Medical Invoice</h4><p class="text-muted">Use the existing Medical digital invoice form and its current Britam Medical invoice template.</p>
+      <ul class="small text-muted"><li>Existing Medical fields and calculations</li><li>Existing Medical Word invoice layout</li><li>Same preview, submit and EFD processing steps</li></ul>
+      <div class="mt-auto"><a class="btn btn-primary" href="{{ url_for('efd_request_digital_form') }}">Create Medical Invoice</a></div>
     </div></div></div>
-    <div class="col-lg-6"><div class="card h-100 shadow-sm"><div class="card-body d-flex flex-column p-4">
-      <div class="mb-3"><span class="badge bg-secondary">Option 2</span></div>
-      <h4>Upload Manual Invoice</h4><p class="text-muted">If you have already prepared the invoice using the existing Word template, upload it directly without completing the digital invoice form.</p>
-      <ul class="small text-muted"><li>Upload an existing Word invoice</li><li>Provide customer/insured name and purpose</li><li>Submit the document to Tax Compliance</li><li>Existing processing and return workflow remains unchanged</li></ul>
+    <div class="col-lg-4"><div class="card h-100 shadow-sm border-success"><div class="card-body d-flex flex-column p-4">
+      <span class="badge bg-success align-self-start mb-3">General Insurance</span><h4>General Insurance Invoice</h4><p class="text-muted">Capture the highlighted details and generate the Gold Voyage-style General Insurance tax invoice.</p>
+      <ul class="small text-muted"><li>Separate General Insurance fields</li><li>Automatic VAT and gross premium calculations</li><li>Attached General Insurance invoice layout</li><li>Same preview, submit and Tax Compliance processing steps</li></ul>
+      <div class="mt-auto"><a class="btn btn-success" href="{{ url_for('efd_request_digital_general_form') }}">Create General Insurance Invoice</a></div>
+    </div></div></div>
+    <div class="col-lg-4"><div class="card h-100 shadow-sm"><div class="card-body d-flex flex-column p-4">
+      <span class="badge bg-secondary align-self-start mb-3">Manual</span><h4>Upload Manual Invoice</h4><p class="text-muted">If the invoice has already been prepared, upload the existing Word invoice directly.</p>
+      <ul class="small text-muted"><li>Upload an existing Word invoice</li><li>Provide customer/insured name and purpose</li><li>Existing processing and return workflow remains unchanged</li></ul>
       <div class="mt-auto"><a class="btn btn-outline-primary" href="{{ url_for('efd_request_manual_new') }}">Upload Manual Invoice</a></div>
     </div></div></div>
   </div>
