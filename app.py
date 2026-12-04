@@ -5756,6 +5756,64 @@ def bank_recon_exception(period_id):
     db.session.commit(); flash("Exception recorded.","success")
     return redirect(url_for("bank_recon_period",account_id=period.account_id,month=period.period))
 
+@app.route("/bank-reconciliation/period/<int:period_id>/exceptions/bulk", methods=["POST"])
+def bank_recon_exceptions_bulk(period_id):
+    """Record a group of selected bank/GL lines as one exception batch."""
+    _bank_recon_access()
+    period=BankReconPeriod.query.get_or_404(period_id)
+    if period.status in ("Approved", "Locked"):
+        abort(403)
+    category=request.form.get("category", "Unidentified Transactions")
+    if category not in BANK_RECON_EXCEPTION_CATEGORIES:
+        abort(400)
+    raw_ids=request.form.getlist("transaction_ids")
+    ids=[]
+    for value in raw_ids:
+        try:
+            tid=int(value)
+            if tid not in ids: ids.append(tid)
+        except (TypeError, ValueError):
+            continue
+    if not ids:
+        flash("Select at least one transaction to classify as an exception.", "warning")
+        return redirect(url_for("bank_recon_period", account_id=period.account_id, month=period.period))
+    txs=BankReconTransaction.query.filter(
+        BankReconTransaction.period_id==period.id,
+        BankReconTransaction.id.in_(ids),
+        BankReconTransaction.match_status.notin_(["Matched", "Resolved"])
+    ).all()
+    if not txs:
+        flash("No eligible unmatched transactions were selected. Matched or resolved lines cannot be classified as exceptions.", "warning")
+        return redirect(url_for("bank_recon_period", account_id=period.account_id, month=period.period))
+    existing={e.transaction_id for e in BankReconException.query.filter(
+        BankReconException.period_id==period.id,
+        BankReconException.transaction_id.in_([t.id for t in txs]),
+        BankReconException.status.notin_(["Resolved"])
+    ).all()}
+    explanation=(request.form.get("explanation") or "").strip()
+    officer=(request.form.get("responsible_officer") or "").strip()
+    expected=_bank_recon_parse_date(request.form["expected_resolution_date"]) if request.form.get("expected_resolution_date") else None
+    created=0
+    for tx in txs:
+        if tx.id in existing:
+            continue
+        db.session.add(BankReconException(period_id=period.id, transaction_id=tx.id,
+            category=category, explanation=explanation, responsible_officer=officer,
+            expected_resolution_date=expected))
+        tx.match_status="Exception"
+        created+=1
+    if created:
+        period.status="Pending Review"
+        _bank_recon_audit(period.id, "Bulk exceptions created",
+            f"Category={category}; transactions={created}; IDs={','.join(str(t.id) for t in txs if t.id not in existing)}; explanation={explanation}")
+        db.session.commit()
+        flash(f"Saved {created} transaction exception(s) as {category} in one batch." + (f" {len(existing)} already had an open exception and were skipped." if existing else ""), "success")
+    else:
+        db.session.rollback()
+        flash("All selected transactions already have open exceptions; no duplicate records were created.", "info")
+    return redirect(url_for("bank_recon_period", account_id=period.account_id, month=period.period))
+
+
 @app.route("/bank-reconciliation/exception/<int:exception_id>/status", methods=["POST"])
 def bank_recon_exception_status(exception_id):
     _bank_recon_access()
