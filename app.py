@@ -3280,13 +3280,27 @@ def _digital_invoice_payload(form):
     return data
 
 
+def _digital_invoice_preparer_short_name(full_name):
+    """Return first initial + surname, e.g. Filibert Augusti -> Faugusti."""
+    value = re.sub(r"\s+", " ", (full_name or "").strip())
+    if not value:
+        return ""
+    # If the session stores an email address, use the local part as the available name.
+    if "@" in value and " " not in value:
+        value = value.split("@", 1)[0].replace(".", " ").replace("_", " ").replace("-", " ")
+    parts = [p for p in value.split(" ") if p]
+    if len(parts) == 1:
+        return parts[0]
+    return parts[0][0].upper() + parts[-1].lower()
+
+
 def _general_insurance_invoice_payload(form):
     fields = ["insured_name", "postal_address", "city", "country", "customer_id", "vrn",
               "reference", "agent", "cover_type", "debit_note", "policy_number",
               "period_from", "period_to"]
     data = {key: (form.get(key) or "").strip() for key in fields}
     data["invoice_type"] = "general_insurance"
-    data["prepared_by"] = (session.get("actor_name") or "").strip()
+    data["prepared_by"] = _digital_invoice_preparer_short_name(session.get("actor_name") or "")
     data["prepared_date"] = datetime.now().strftime("%d %B %Y")
     data["captured_date"] = datetime.now().strftime("%d %B %Y")
     data["vat_rate"] = (form.get("vat_rate") or "").strip()
@@ -3294,7 +3308,8 @@ def _general_insurance_invoice_payload(form):
         data["net_amount"] = Decimal((form.get("net_amount") or "").replace(",", "").strip())
     except (InvalidOperation, AttributeError):
         data["net_amount"] = None
-    required = ["insured_name", "postal_address", "city", "country", "customer_id", "vrn",
+    # VRN is optional for General Insurance customers; keep it blank when not supplied.
+    required = ["insured_name", "postal_address", "city", "country", "customer_id",
                 "agent", "cover_type", "debit_note", "policy_number", "period_from",
                 "period_to", "prepared_by"]
     missing = [key for key in required if not data.get(key)]
@@ -3350,7 +3365,10 @@ def _build_general_insurance_invoice_docx(data):
         elif t.startswith("CUSTIN:"):
             set_prefix(p, "CUSTIN: ", data["customer_id"])
         elif t.startswith("VRN:"):
-            set_prefix(p, "VRN: ", data["vrn"])
+            if data.get("vrn"):
+                set_prefix(p, "VRN: ", data["vrn"])
+            else:
+                p._element.getparent().remove(p._element)
         elif t.startswith("Reference:"):
             set_prefix(p, "Reference: ", data.get("reference") or "—")
         elif t.startswith("AGENT:"):
@@ -3401,7 +3419,7 @@ def _build_general_insurance_invoice_docx(data):
         for cell in row.cells:
             for p in cell.paragraphs:
                 if "System Date Captured" in p.text:
-                    _set_paragraph_text_preserving_first_run(p, "System Date Captured: " + data["captured_date"])
+                    _set_paragraph_text_preserving_first_run(p, data["captured_date"])
     # Remove all yellow demonstration highlighting from the final invoice.
     for p in doc.paragraphs:
         for r in p.runs: r.font.highlight_color = None
@@ -3897,7 +3915,10 @@ def efd_request_process(request_id):
             app.logger.exception("Unable to generate processed digital invoice %s", item.reference)
             flash(f"Could not generate the processed digital invoice: {exc}", "danger")
             return redirect(url_for("efd_request_detail", request_id=item.id))
-        fname = f"{item.reference}_Processed_Tax_Invoice.docx"
+        # Use the insured/customer name in the download filename for easy identification.
+        customer_label = re.sub(r"\s+", " ", (item.supplier_name or "Customer").strip())
+        customer_label = re.sub(r'[\\/:*?"<>|]+', "", customer_label).strip(" .") or "Customer"
+        fname = f"{customer_label} processed invoice.docx"
         item.processed_filename = fname
         item.processed_file_data = data
         action_comment = f"Digital invoice processed internally; receipt time {receipt}; verification URL {verification_url}"
