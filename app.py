@@ -270,6 +270,9 @@ class SupplierTINImportBatch(db.Model):
     def added_count(self):
         try: return len(__import__('json').loads(self.added_tins or '[]'))
         except Exception: return 0
+    @property
+    def total_count(self):
+        return self.added_count + int(self.updated_count or 0)
 
 class SupplierTINMaster(db.Model):
     """Reusable supplier/agency TIN reference; TIN is stored as text."""
@@ -2552,17 +2555,24 @@ def _wht_ledger_type(sheet_name):
     return None
 
 def _wht_match(name):
-    candidates=[]
+    # Compare the ledger counterparty against BOTH names held for each TIN.
+    # Keep only the strongest name hit per TIN so a business and its agent
+    # do not create a false conflict against the same taxpayer.
+    best_by_tin={}
     for supplier in SupplierTINMaster.query.all():
         for field, value in [('Business Name', supplier.agency_name), ('Agent Name', supplier.proprietor_name)]:
-            if value:
-                score=_wht_score(name, value)
-                if score >= 60:
-                    candidates.append((score, supplier.tin, value, field))
-    candidates.sort(key=lambda x: x[0], reverse=True)
+            if not value:
+                continue
+            score=_wht_score(name, value)
+            if score >= 60:
+                candidate=(score, supplier.tin, value, field)
+                current=best_by_tin.get(supplier.tin)
+                if current is None or candidate[0] > current[0]:
+                    best_by_tin[supplier.tin]=candidate
+    candidates=sorted(best_by_tin.values(), key=lambda x: x[0], reverse=True)
     if not candidates: return None, None, None, None, 0, 'Unmatched'
     best=candidates[0]
-    # Any near-equal candidate with a different TIN requires human review.
+    # Similar name hits belonging to different TINs must be reviewed.
     conflicting={c[1] for c in candidates if c[0] >= max(60, best[0]-3)}
     if len(conflicting)>1:
         return None, best[1], best[2], best[3], best[0], 'Second Review'
@@ -2598,8 +2608,10 @@ def wht_tin_home():
     masters=SupplierTINMaster.query.order_by(SupplierTINMaster.agency_name.asc()).limit(500).all()
     batches=WHTTINBatch.query.order_by(WHTTINBatch.imported_at.desc()).limit(50).all()
     master_batches=SupplierTINImportBatch.query.order_by(SupplierTINImportBatch.imported_at.desc()).limit(30).all()
+    master_total=SupplierTINMaster.query.count()
+    last_master_batch=master_batches[0] if master_batches else None
     counts={s:WHTTINLedgerRow.query.filter_by(match_status=s).count() for s in ['Auto-Matched','Second Review','Unmatched','Manually Approved']}
-    return render_template('wht_tin.html', masters=masters, batches=batches, master_batches=master_batches, counts=counts)
+    return render_template('wht_tin.html', masters=masters, batches=batches, master_batches=master_batches, counts=counts, master_total=master_total, last_master_batch=last_master_batch)
 
 @app.route('/wht-tin/master/import', methods=['POST'])
 def wht_tin_master_import():
@@ -2625,7 +2637,7 @@ def wht_tin_master_import():
             for n in names:
                 if n in headers: return headers.index(n)
             return None
-        ti=col('tin','supplier tin','taxpayer identification number'); ai=col('business name','agency name','supplier name'); pi=col('agent name','agent name optional','sole proprietor name','proprietor name','owner name')
+        ti=col('tin','supplier tin','taxpayer identification number'); ai=col('business name','business/agency name','agency name','supplier name'); pi=col('agent name','agent name optional','agent/proprietor name','agent proprietor name','sole proprietor name','proprietor name','owner name')
         if ti is None or ai is None: raise ValueError('Required columns: TIN and Business Name. Agent Name is optional.')
         # Prefetch existing records once rather than issuing a SELECT for every spreadsheet row.
         existing_by_tin={m.tin:m for m in SupplierTINMaster.query.all()}
@@ -2634,6 +2646,7 @@ def wht_tin_master_import():
         db.session.add(import_batch); db.session.flush()
         added=updated=processed=0
         added_tins=[]
+        updated_tins=set()
         file_seen={}
         for rn,row in enumerate(iterator, start=2):
             tin=str(row[ti] or '').strip() if ti < len(row) else ''
@@ -2651,7 +2664,11 @@ def wht_tin_master_import():
             if obj:
                 old_name=(obj.agency_name or '').strip().casefold()
                 if old_name and old_name!=agency.casefold(): agency_to_tin.pop(old_name,None)
-                obj.agency_name=agency; obj.proprietor_name=proprietor or None; obj.updated_by=session.get('actor_name','Tax Compliance'); updated+=1
+                obj.agency_name=agency
+                # A blank optional Agent Name must not erase a previously captured name.
+                if proprietor:
+                    obj.proprietor_name=proprietor
+                obj.updated_by=session.get('actor_name','Tax Compliance'); updated_tins.add(tin)
             else:
                 obj=SupplierTINMaster(tin=tin, agency_name=agency, proprietor_name=proprietor or None, updated_by=session.get('actor_name','Tax Compliance'), created_import_batch_id=import_batch.id)
                 db.session.add(obj); existing_by_tin[tin]=obj; added_tins.append(tin); added+=1
@@ -2659,9 +2676,12 @@ def wht_tin_master_import():
             processed+=1
             # Bound ORM pending state for large files while retaining one transaction.
             if processed % 500 == 0: db.session.flush()
-        import_batch.added_tins=__import__('json').dumps(added_tins); import_batch.updated_count=updated
+        unique_added=sorted(set(added_tins))
+        import_batch.added_tins=__import__('json').dumps(unique_added)
+        import_batch.updated_count=len(updated_tins)
         db.session.commit()
-        flash(f'Supplier TIN Master updated: {added} new and {updated} updated record(s).', 'success')
+        total_imported=len(unique_added) + len(updated_tins)
+        flash(f'Supplier TIN import summary: {total_imported} TIN(s) processed — {len(unique_added)} new and {len(updated_tins)} updated. Total TINs now in the master: {SupplierTINMaster.query.count()}.', 'success')
     except Exception as exc:
         db.session.rollback(); flash(f'Master import failed: {exc}', 'danger')
     finally:
