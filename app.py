@@ -4003,10 +4003,13 @@ def efd_request_process(request_id):
     role = session.get("role")
     if role not in ("tax", "admin"):
         abort(403)
+    # CETTP deliberately keeps administrators in the legacy "tax" workspace role;
+    # their separate is_admin session flag is the authoritative admin permission.
+    is_admin = (role == "admin" or bool(session.get("is_admin")))
     item=EFDInvoiceRequest.query.get_or_404(request_id)
     is_correction = item.status == "Correction Requested"
     # Only an administrator may reprocess a completed EFD invoice returned by its initiator.
-    if is_correction and role != "admin":
+    if is_correction and not is_admin:
         abort(403)
     if item.status in ("Completed", "Rejected", "Deleted") and not is_correction:
         flash("This invoice cannot be processed in its current status.", "warning")
@@ -4087,7 +4090,7 @@ def efd_request_retry_email(request_id):
     if session.get("role") not in ("tax", "admin"):
         abort(403)
     item = EFDInvoiceRequest.query.get_or_404(request_id)
-    if item.status == "Correction Requested" and session.get("role") != "admin":
+    if item.status == "Correction Requested" and not (session.get("role") == "admin" or session.get("is_admin")):
         abort(403)
     if item.processed_file_data:
         is_correction = item.status == "Correction Requested"
