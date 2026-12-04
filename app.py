@@ -704,7 +704,7 @@ def _notification_recipients():
     return [address.strip() for address in raw.replace(";", ",").split(",") if address.strip()]
 
 
-def _central_send_email(module, event_key, subject, body, recipients=None, reference_id=None):
+def _central_send_email(module, event_key, subject, body, recipients=None, reference_id=None, attachments=None):
     """Send email independently of best-effort audit persistence.
 
     A failure to write the audit row must never prevent the SMTP attempt.
@@ -714,11 +714,8 @@ def _central_send_email(module, event_key, subject, body, recipients=None, refer
     recipients = recipients if recipients is not None else _notification_recipients()
     recipients = [str(x).strip() for x in (recipients or []) if str(x).strip()]
     recipient_label = ", ".join(recipients) if recipients else "NOT_CONFIGURED"
-    host = os.environ.get("SMTP_HOST", "smtp.gmail.com").strip()
-    # Ignore legacy Yahoo host values so an old Render setting cannot keep CETTP
-    # routing notifications through Yahoo after this upgrade.
-    if "yahoo" in host.lower():
-        host = "smtp.gmail.com"
+    # All portal notifications use the linked Gmail SMTP service.
+    host = "smtp.gmail.com"
     try:
         port = int(os.environ.get("SMTP_PORT", "587"))
     except (TypeError, ValueError):
@@ -751,6 +748,14 @@ def _central_send_email(module, event_key, subject, body, recipients=None, refer
         if len(recipients) > 1:
             message["Cc"] = ", ".join(recipients[1:])
         message.set_content(body or "")
+        for attachment in (attachments or []):
+            try:
+                filename, payload, content_type = attachment
+                maintype, _, subtype = (content_type or "application/octet-stream").partition("/")
+                message.add_attachment(payload, maintype=maintype or "application",
+                                       subtype=subtype or "octet-stream", filename=filename)
+            except Exception:
+                logger.exception("Could not attach notification file module=%s event=%s", module, event_key)
         try:
             context = ssl.create_default_context()
             if port == 465 or os.environ.get("SMTP_USE_SSL", "").strip().lower() in {"1", "true", "yes"}:
@@ -3323,7 +3328,7 @@ def efd_request_manual_new():
             f"Purpose: {item.purpose}\nUploaded invoice: {item.original_filename}\n\n"
             "Please log in to CETTP Tax Compliance Workplace to review and process.")
     ok, err = _central_send_email("efd_invoice_requests", "request_submitted", subject,
-        body, recipients=["faugusti@britam.co.tz"], reference_id=item.id)
+        body, recipients=(_notification_recipients() or ["faugusti@britam.co.tz"]), reference_id=item.id)
     flash("Manual invoice request submitted for Tax Compliance processing." +
           (" Tax Compliance was notified." if ok else f" Email notification failed: {err}"),
           "success" if ok else "warning")
@@ -3807,7 +3812,7 @@ def efd_request_digital_confirm(request_id):
         db.session.commit()
         subject = f"New digital tax invoice request: {item.reference}"
         body = f"A digital tax invoice is awaiting Tax Compliance processing.\n\nReference: {item.reference}\nInsured: {item.supplier_name}\nVAT rate: {invoice.vat_rate}%\nRequester: {item.requester_email}\n\nPlease log in to CETTP Tax Compliance Workplace."
-        ok, err = _central_send_email("efd_invoice_requests", "request_submitted", subject, body, recipients=["faugusti@britam.co.tz"], reference_id=item.id)
+        ok, err = _central_send_email("efd_invoice_requests", "request_submitted", subject, body, recipients=(_notification_recipients() or ["faugusti@britam.co.tz"]), reference_id=item.id)
         flash("Digital invoice submitted for Tax Compliance processing." + (" Tax Compliance was notified." if ok else f" Email notification failed: {err}"), "success" if ok else "warning")
         return redirect(url_for("efd_request_my"))
     return render_template("digital_invoice_confirm.html", item=item, data=data, vat_rate=invoice.vat_rate)
@@ -3823,6 +3828,36 @@ def efd_request_workplace():
     if session.get("role") not in ("tax", "admin"): return redirect(url_for("home"))
     rows=EFDInvoiceRequest.query.filter(EFDInvoiceRequest.status.notin_(["Deleted", "Draft"])).order_by(EFDInvoiceRequest.created_at.desc()).all()
     return render_template("efd_request_workplace.html", requests=rows)
+
+
+@app.route("/efd-requests/<int:request_id>/request-reprocess", methods=["POST"])
+def efd_request_request_reprocess(request_id):
+    """Let the original initiator send a completed invoice back to Tax Compliance."""
+    if session.get("role") != "initiator": abort(403)
+    item = EFDInvoiceRequest.query.get_or_404(request_id)
+    if item.requester_email != _initiator_email(): abort(403)
+    if item.status != "Completed" or not item.processed_file_data:
+        flash("Only a completed invoice with a processed EFD document can be sent for correction.", "warning")
+        return redirect(url_for("efd_request_detail", request_id=item.id))
+    comment = (request.form.get("comment") or "").strip()
+    if not comment:
+        flash("Please explain what needs to be corrected before resubmitting to Tax Compliance.", "warning")
+        return redirect(url_for("efd_request_detail", request_id=item.id))
+    item.status = "Correction Requested"
+    item.tax_notes = "Initiator correction request: " + comment
+    item.updated_at = datetime.utcnow()
+    db.session.add(EFDRequestAudit(request_id=item.id, reference=item.reference,
+        actor=_initiator_email(), action="Initiator requested EFD correction and reprocessing", comment=comment))
+    db.session.commit()
+    subject = f"EFD correction awaiting admin: {item.reference}"
+    body = (f"An initiator has requested correction of a processed EFD invoice.\n\n"
+            f"Reference: {item.reference}\nCustomer: {item.supplier_name}\n"
+            f"Initiator: {item.requester_email}\nCorrection required: {comment}\n\n"
+            "Administrator action is required to reprocess this invoice. The original request reference and invoice data have been retained.")
+    ok, err = _central_send_email("efd_invoice_requests", "correction_requested", subject, body,
+        recipients=(_notification_recipients() or ["faugusti@britam.co.tz"]), reference_id=item.id)
+    flash("Correction request sent to the administrator." + (" Notification sent." if ok else f" Email failed: {err}"), "success" if ok else "warning")
+    return redirect(url_for("efd_request_my"))
 
 @app.route("/efd-requests/<int:request_id>")
 def efd_request_detail(request_id):
@@ -3944,7 +3979,7 @@ def efd_request_amend(request_id):
     db.session.commit()
     subject = f"EFD request resubmitted: {item.reference}"
     body = f"An amended EFD invoice request has been resubmitted for review.\n\nRequest: {item.reference}\nCustomer: {item.supplier_name}\nInitiator: {item.requester_email}\n\nPlease log in to CETTP Tax Compliance Workplace to review."
-    ok, err = _central_send_email("efd_invoice_requests", "request_resubmitted", subject, body, recipients=["faugusti@britam.co.tz"], reference_id=item.id)
+    ok, err = _central_send_email("efd_invoice_requests", "request_resubmitted", subject, body, recipients=(_notification_recipients() or ["faugusti@britam.co.tz"]), reference_id=item.id)
     flash("Request amended and resubmitted." + (" Tax Compliance was notified." if ok else f" Notification email failed: {err}"), "success" if ok else "warning")
     return redirect(url_for("efd_request_my"))
 
@@ -3965,8 +4000,17 @@ def efd_request_processed(request_id):
 
 @app.route("/efd-requests/<int:request_id>/process", methods=["POST"])
 def efd_request_process(request_id):
-    if session.get("role") not in ("tax", "admin"): abort(403)
+    role = session.get("role")
+    if role not in ("tax", "admin"):
+        abort(403)
     item=EFDInvoiceRequest.query.get_or_404(request_id)
+    is_correction = item.status == "Correction Requested"
+    # Only an administrator may reprocess a completed EFD invoice returned by its initiator.
+    if is_correction and role != "admin":
+        abort(403)
+    if item.status in ("Completed", "Rejected", "Deleted") and not is_correction:
+        flash("This invoice cannot be processed in its current status.", "warning")
+        return redirect(url_for("efd_request_detail", request_id=item.id))
     code=(request.form.get("verification_code", "") or "").strip()
     raw_receipt=(request.form.get("receipt_time", "") or "").strip()
     digital_invoice = DigitalTaxInvoice.query.filter_by(request_id=item.id).first()
@@ -4016,19 +4060,26 @@ def efd_request_process(request_id):
     item.status="Completed"
     item.updated_at=datetime.utcnow()
     db.session.add(EFDRequestAudit(request_id=item.id, reference=item.reference,
-        actor=session.get("actor_name", "Tax Compliance"), action="Invoice processed", comment=action_comment))
+        actor=session.get("actor_name", "Administrator" if is_correction else "Tax Compliance"),
+        action=("EFD invoice corrected and reprocessed by administrator" if is_correction else "Invoice processed"),
+        comment=action_comment))
     db.session.commit()
-    subject=f"Your EFD invoice request has been processed: {item.reference}"
-    body=(f"Your EFD invoice request has been processed and is ready for download in CETTP.\n\n"
-          f"Request: {item.reference}\nSupplier: {item.supplier_name}\n"
-          f"Verification code: {code}\nReceipt time: {receipt}\n\n"
-          "Log in to the Initiator Portal and open your request to download the final Word invoice with its QR code.")
-    email_ok, email_error = _central_send_email("efd_invoice_requests", "request_processed", subject, body,
-        recipients=[item.requester_email], reference_id=item.id)
+    subject=(f"Your corrected EFD invoice is ready: {item.reference}" if is_correction
+             else f"Your EFD invoice request has been processed: {item.reference}")
+    body=((f"The administrator has corrected and reprocessed your EFD invoice. The revised processed invoice is attached to this email.\n\n"
+           if is_correction else "Your EFD invoice request has been processed. The processed invoice is attached.\n\n")
+          + f"Request: {item.reference}\nCustomer: {item.supplier_name}\n"
+          + f"Verification code: {code}\nReceipt time: {receipt}\n\n"
+          + "The latest processed invoice is also available in your CETTP Initiator Portal.")
+    email_ok, email_error = _central_send_email("efd_invoice_requests",
+        "correction_reprocessed" if is_correction else "request_processed", subject, body,
+        recipients=[item.requester_email], reference_id=item.id,
+        attachments=[(item.processed_filename or "Processed EFD invoice.docx", item.processed_file_data,
+                      "application/vnd.openxmlformats-officedocument.wordprocessingml.document")])
     if email_ok:
-        flash("Request completed. The final Word invoice and QR code were generated in CETTP, and the initiator was notified.", "success")
+        flash("Corrected invoice reprocessed. The revised invoice was emailed to the initiator." if is_correction else "Invoice processed and emailed to the initiator.", "success")
     else:
-        flash(f"Invoice generated and saved, BUT notification to {item.requester_email} failed: {email_error}", "danger")
+        flash(f"Invoice saved, but the email to {item.requester_email} failed: {email_error}", "danger")
     return redirect(url_for("efd_request_detail", request_id=item.id))
 
 @app.route("/efd-requests/<int:request_id>/retry-email", methods=["POST"])
@@ -4036,12 +4087,17 @@ def efd_request_retry_email(request_id):
     if session.get("role") not in ("tax", "admin"):
         abort(403)
     item = EFDInvoiceRequest.query.get_or_404(request_id)
+    if item.status == "Correction Requested" and session.get("role") != "admin":
+        abort(403)
     if item.processed_file_data:
-        subject = f"Your EFD invoice request has been processed: {item.reference}"
-        body = (f"Your EFD invoice request has been processed and is ready for download in CETTP.\\n\\n"
-                f"Request: {item.reference}\\nCustomer: {item.supplier_name}\\n"
-                f"Log in to the Initiator Portal and open your request to download the processed invoice.")
-        event_key = "request_processed_retry"
+        is_correction = item.status == "Correction Requested"
+        subject = (f"Your corrected EFD invoice is ready: {item.reference}" if is_correction
+                   else f"Your EFD invoice request has been processed: {item.reference}")
+        body = ((f"Your corrected EFD invoice has been reprocessed. The revised invoice is attached.\n\n"
+                 if is_correction else "Your EFD invoice request has been processed. The invoice is attached.\n\n")
+                + f"Request: {item.reference}\nCustomer: {item.supplier_name}\n"
+                + "The latest invoice is also available in your CETTP Initiator Portal.")
+        event_key = "correction_reprocessed_retry" if is_correction else "request_processed_retry"
         recipients = [item.requester_email]
     else:
         subject = f"New EFD invoice request: {item.reference}"
@@ -4050,8 +4106,11 @@ def efd_request_retry_email(request_id):
                 f"Requester: {item.requester_email}\\nOpen the CETTP Tax Compliance Workplace.")
         event_key = "request_submitted_retry"
         recipients = ["faugusti@britam.co.tz"]
+    retry_attachments = ([(item.processed_filename or "Processed EFD invoice.docx", item.processed_file_data,
+                           "application/vnd.openxmlformats-officedocument.wordprocessingml.document")]
+                         if item.processed_file_data and recipients == [item.requester_email] else None)
     ok, error = _central_send_email("efd_invoice_requests", event_key, subject, body,
-        recipients=recipients, reference_id=item.id)
+        recipients=recipients, reference_id=item.id, attachments=retry_attachments)
     flash("Completion email sent successfully." if ok else f"Email retry failed: {error}",
           "success" if ok else "danger")
     return redirect(url_for("efd_request_detail", request_id=item.id))
