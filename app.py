@@ -2514,13 +2514,9 @@ def vat_reconciliation_exceptions_export():
 
 
 # WHT TIN Master and combined multi-sheet ledger matching
-WHT_NAMED_LEDGERS = {
-    'MEDICAL REINSURANCE PREMIUM': 'Medical Reinsurance Premium',
-    'GI REINSURANCE PREMIUM': 'GI Reinsurance Premium',
-    'PRIOR PERIODS': 'Prior Periods',
-    'SMART BROKERS': 'Smart Brokers',
-    'NON SMART AGENCIES': 'Non-Smart Agencies',
-}
+WHT_ALLOWED_GL_SHEETS = {'330301', '330302', '330304', '330305', '330309', '330313', '330318'}
+WHT_NAMED_LEDGERS = {'PRIOR PERIODS': 'Prior Periods', 'MEDICAL': 'Medical', 'GI': 'GI', 'SMART BROKERS': 'Smart Brokers', 'NON SMART BROKERS': 'Non-Smart Brokers'}
+WHT_NAMED_LEDGER_ALIASES = {'MEDICAL REINSURANCE PREMIUM': 'Medical', 'GI REINSURANCE PREMIUM': 'GI', 'NON SMART AGENCIES': 'Non-Smart Brokers'}
 WHT_LEDGER_HEADERS = ['GL Date', 'Natural Account Description', 'Transaction Number', 'Batch Name',
     'Supplier/Customer Name', 'Transaction', 'Transaction Description', 'Accounted Amount', 'GROSS-AMOUNT', 'TIN']
 
@@ -2543,18 +2539,22 @@ def _wht_score(left, right):
 def _wht_ledger_type(sheet_name):
     import re
     raw = ' '.join(str(sheet_name or '').upper().replace('_',' ').replace('-',' ').split())
-    digits = re.search(r'(?<!\\d)(3303(?:0[1-9]|1[0-8]))(?!\\d)', raw)
-    if digits: return digits.group(1)
-    key = raw.replace('  ', ' ')
-    for candidate, label in WHT_NAMED_LEDGERS.items():
-        if key == candidate or key.replace(' ', '') == candidate.replace(' ', ''):
-            return label
+    # Accept sheet titles such as '330301 - Agency WHT' while restricting
+    # the account code itself to the seven approved ledgers.
+    code = re.search(r'(?<!\d)(3303(?:01|02|04|05|09|13|18))(?!\d)', raw)
+    if code and code.group(1) in WHT_ALLOWED_GL_SHEETS:
+        return code.group(1)
+    compact = raw.replace(' ', '')
+    for mapping in (WHT_NAMED_LEDGERS, WHT_NAMED_LEDGER_ALIASES):
+        for candidate, label in mapping.items():
+            if compact == candidate.replace(' ', ''):
+                return label
     return None
 
 def _wht_match(name):
     candidates=[]
     for supplier in SupplierTINMaster.query.all():
-        for field, value in [('Agency Name', supplier.agency_name), ('Proprietor Name', supplier.proprietor_name)]:
+        for field, value in [('Business Name', supplier.agency_name), ('Agent Name', supplier.proprietor_name)]:
             if value:
                 score=_wht_score(name, value)
                 if score >= 60:
@@ -2576,10 +2576,10 @@ def wht_tin_template(kind):
     wb=Workbook()
     if kind == 'master':
         ws=wb.active; ws.title='Supplier TIN Master'
-        ws.append(['TIN','Agency Name','Sole Proprietor Name'])
+        ws.append(['TIN','Business Name','Agent Name (Optional)'])
     elif kind == 'ledgers':
         wb.remove(wb.active)
-        names=[str(n) for n in range(330301,330319)] + list(WHT_NAMED_LEDGERS.values())
+        names=sorted(WHT_ALLOWED_GL_SHEETS, key=int) + list(WHT_NAMED_LEDGERS.values())
         for name in names:
             ws=wb.create_sheet(name[:31]); ws.append(WHT_LEDGER_HEADERS)
     else:
@@ -2625,8 +2625,8 @@ def wht_tin_master_import():
             for n in names:
                 if n in headers: return headers.index(n)
             return None
-        ti=col('tin','supplier tin','taxpayer identification number'); ai=col('agency name','business name','supplier name'); pi=col('sole proprietor name','proprietor name','owner name')
-        if ti is None or ai is None: raise ValueError('Required columns: TIN and Agency Name/Business Name. Sole Proprietor Name is optional.')
+        ti=col('tin','supplier tin','taxpayer identification number'); ai=col('business name','agency name','supplier name'); pi=col('agent name','agent name optional','sole proprietor name','proprietor name','owner name')
+        if ti is None or ai is None: raise ValueError('Required columns: TIN and Business Name. Agent Name is optional.')
         # Prefetch existing records once rather than issuing a SELECT for every spreadsheet row.
         existing_by_tin={m.tin:m for m in SupplierTINMaster.query.all()}
         agency_to_tin={m.agency_name.strip().casefold():m.tin for m in existing_by_tin.values() if m.agency_name}
@@ -2640,7 +2640,7 @@ def wht_tin_master_import():
             agency=str(row[ai] or '').strip() if ai < len(row) else ''
             proprietor=str(row[pi] or '').strip() if pi is not None and pi < len(row) else ''
             if not tin and not agency: continue
-            if not tin or not agency: raise ValueError(f'Row {rn}: both TIN and Agency Name are required.')
+            if not tin or not agency: raise ValueError(f'Row {rn}: both TIN and Business Name are required.')
             if len(tin)>40: raise ValueError(f'Row {rn}: TIN is too long.')
             file_tin=file_seen.get(agency.casefold())
             if file_tin and file_tin!=tin: raise ValueError(f'Row {rn}: agency name appears with conflicting TINs in this file ({file_tin} and {tin}).')
@@ -2679,7 +2679,7 @@ def wht_tin_import():
         parsed=[]
         for ws in wb.worksheets:
             ledger_type=_wht_ledger_type(ws.title)
-            if not ledger_type: raise ValueError(f'Worksheet "{ws.title}" is not recognised. Use GL codes 330301–330318 or one of the five agreed ledger names.')
+            if not ledger_type: raise ValueError(f'Worksheet "{ws.title}" is not recognised. Use only GL sheets 330301, 330302, 330304, 330305, 330309, 330313, 330318 or Prior Periods, Medical, GI, Smart Brokers and Non-Smart Brokers.')
             iterator=ws.iter_rows(values_only=True); header=next(iterator, None)
             if not header: continue
             headers=[' '.join(str(v or '').strip().lower().replace('_',' ').split()) for v in header]
@@ -2717,13 +2717,27 @@ def wht_tin_import():
 @app.route('/wht-tin/master/add', methods=['POST'])
 def wht_tin_master_add():
     if not _tax_required(): return redirect(url_for('home'))
-    tin=request.form.get('tin','').strip(); agency=request.form.get('agency_name','').strip(); proprietor=request.form.get('proprietor_name','').strip()
-    if not tin or not agency: flash('TIN and Agency Name are required.', 'warning')
+    tin=request.form.get('tin','').strip(); agency=request.form.get('business_name', request.form.get('agency_name','')).strip(); proprietor=request.form.get('agent_name', request.form.get('proprietor_name','')).strip()
+    if not tin or not agency: flash('TIN and Business Name are required.', 'warning')
     elif len(tin)>40: flash('TIN is too long.', 'warning')
     elif SupplierTINMaster.query.filter_by(tin=tin).first(): flash('This TIN already exists. Use the master import to update its details.', 'warning')
     elif SupplierTINMaster.query.filter(func.lower(SupplierTINMaster.agency_name)==agency.lower()).first(): flash('This agency name is already mapped to another TIN.', 'warning')
     else:
         db.session.add(SupplierTINMaster(tin=tin,agency_name=agency,proprietor_name=proprietor or None,updated_by=session.get('actor_name','Tax Compliance'))); db.session.commit(); flash('Single TIN added successfully.', 'success')
+    return redirect(url_for('wht_tin_home'))
+
+@app.route('/wht-tin/master/clear-imported', methods=['POST'])
+def wht_tin_master_clear_imported():
+    if not _tax_required(): return redirect(url_for('home'))
+    try:
+        imported = SupplierTINMaster.query.filter(SupplierTINMaster.created_import_batch_id.isnot(None)).all()
+        removed = len(imported)
+        for record in imported: db.session.delete(record)
+        SupplierTINImportBatch.query.delete(synchronize_session=False)
+        db.session.commit()
+        flash(f'Cleared {removed} imported Supplier TIN Master record(s) and upload history. Manually added records were retained.', 'success')
+    except Exception as exc:
+        db.session.rollback(); flash(f'Unable to clear imported Supplier TIN Master data: {exc}', 'danger')
     return redirect(url_for('wht_tin_home'))
 
 @app.route('/wht-tin/master/batch/<int:batch_id>/delete', methods=['POST'])
@@ -2788,7 +2802,7 @@ def wht_tin_report(batch_id):
         ws=wb.create_sheet(title); ws.append(['Ledger Sheet','Row','Supplier/Customer Name','Suggested Name','Candidate TIN','Confidence %','Reason/Status'])
         for r in rows:
             if r.match_status==status: ws.append([r.sheet_name,r.row_number,r.supplier_name,r.candidate_name,r.candidate_tin,float(r.confidence or 0), 'Conflicting TIN candidates or 60%–79% similarity' if status=='Second Review' else 'Below 60% similarity / no reliable match'])
-    ws=wb.create_sheet('Supplier TIN Master'); ws.append(['TIN','Agency Name','Sole Proprietor Name'])
+    ws=wb.create_sheet('Supplier TIN Master'); ws.append(['TIN','Business Name','Agent Name (Optional)'])
     for m in SupplierTINMaster.query.order_by(SupplierTINMaster.agency_name).all(): ws.append([m.tin,m.agency_name,m.proprietor_name])
     for ws in wb.worksheets:
         ws.freeze_panes='A2'; ws.auto_filter.ref=ws.dimensions
