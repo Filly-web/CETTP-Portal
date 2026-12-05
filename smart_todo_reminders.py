@@ -35,9 +35,11 @@ def _already_sent(event_key, user_id):
 def send_user(user, subject, body, event_key):
     if not user.email:
         return False, "User has no email address"
+    # Smart To Do and unified daily management digest are centrally delivered
+    # to the designated Tax Compliance recipient, not to each user's profile email.
     return _central_send_email(
         "smart_to_do_list", event_key, subject, body,
-        recipients=[user.email], reference_id=user.id,
+        recipients=["faugusti@britam.co.tz"], reference_id=user.id,
     )
 
 
