@@ -727,7 +727,7 @@ def _notification_recipients():
     return [address.strip() for address in raw.replace(";", ",").split(",") if address.strip()]
 
 
-def _central_send_email(module, event_key, subject, body, recipients=None, reference_id=None, attachments=None):
+def _central_send_email(module, event_key, subject, body, recipients=None, reference_id=None, attachments=None, html_body=None):
     """Send email independently of best-effort audit persistence.
 
     A failure to write the audit row must never prevent the SMTP attempt.
@@ -771,6 +771,8 @@ def _central_send_email(module, event_key, subject, body, recipients=None, refer
         if len(recipients) > 1:
             message["Cc"] = ", ".join(recipients[1:])
         message.set_content(body or "")
+        if html_body:
+            message.add_alternative(html_body, subtype="html")
         for attachment in (attachments or []):
             try:
                 filename, payload, content_type = attachment

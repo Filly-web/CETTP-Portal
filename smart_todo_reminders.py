@@ -1,10 +1,7 @@
-"""Smart To Do List scheduled notifications.
-
-Can be called by an external scheduler through the secure CETTP endpoint;
-no Render Cron Job or separate worker process is required.
-"""
+"""Smart To Do List scheduled notifications and compact HTML management digest."""
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
+from html import escape
 
 from app import (
     app, db, CETTPUser, SmartTodoTask, SmartTodoDayName, PortalEmailLog,
@@ -32,91 +29,134 @@ def _already_sent(event_key, user_id):
     ).first() is not None
 
 
-def send_user(user, subject, body, event_key):
+def send_user(user, subject, body, event_key, html_body=None):
     if not user.email:
         return False, "User has no email address"
-    # Smart To Do and unified daily management digest are centrally delivered
-    # to the designated Tax Compliance recipient, not to each user's profile email.
     return _central_send_email(
         "smart_to_do_list", event_key, subject, body,
         recipients=["faugusti@britam.co.tz"], reference_id=user.id,
+        html_body=html_body,
     )
 
 
 def _management_digest(user, now_local, period_label):
-    """Build a read-only operational snapshot from existing CETTP records."""
+    """Return a concise plain-text and HTML dashboard from live CETTP records."""
     today = now_local.date()
     horizon = today + timedelta(days=5)
+
     deadlines = TaxDeadline.query.filter(
         TaxDeadline.due_date <= horizon,
         ~TaxDeadline.status.in_(["Completed", "Not Applicable"]),
-    ).order_by(TaxDeadline.due_date.asc()).limit(30).all()
+    ).order_by(TaxDeadline.due_date.asc()).all()
     overdue = [d for d in deadlines if d.due_date < today]
     due_soon = [d for d in deadlines if today <= d.due_date <= horizon]
 
-    open_cases = Case.query.filter(Case.workflow_status != "Closed").order_by(Case.created_at.asc()).limit(30).all()
-    efd_pending = EFDInvoiceRequest.query.filter(
-        ~EFDInvoiceRequest.status.in_(["Completed", "Processed", "Closed"])
-    ).order_by(EFDInvoiceRequest.created_at.asc()).limit(30).all()
-    wht_due = InvestmentWHT.query.filter(
-        InvestmentWHT.maturity_date <= horizon
-    ).order_by(InvestmentWHT.maturity_date.asc()).limit(30).all()
+    open_cases = Case.query.filter(Case.workflow_status != "Closed").order_by(Case.created_at.asc()).all()
+    efd_all = EFDInvoiceRequest.query.order_by(EFDInvoiceRequest.created_at.asc()).all()
+    excluded_efd = {"completed", "processed", "closed", "deleted", "rejected", "cancelled"}
+    efd_pending = [e for e in efd_all if (e.status or "").strip().lower() not in excluded_efd]
+
+    matured_investments = InvestmentWHT.query.filter(InvestmentWHT.maturity_date <= today).order_by(InvestmentWHT.maturity_date.asc()).all()
+    wht_followups = [w for w in matured_investments if w.outstanding_wht > 0 or not w.certificate_data]
     unresolved = BankReconException.query.filter(
         ~BankReconException.status.in_(["Resolved", "Closed", "Completed"])
-    ).order_by(BankReconException.created_at.asc()).limit(30).all()
+    ).order_by(BankReconException.created_at.asc()).all()
 
-    lines = [
-        f"CETTP DAILY MANAGEMENT DIGEST – {period_label}",
-        f"Prepared: {now_local:%A, %d %B %Y %I:%M %p} EAT", "",
-        "1. TAX CALENDAR – OVERDUE / DUE WITHIN 5 DAYS",
-        f"Overdue: {len(overdue)} | Due within 5 days: {len(due_soon)}",
-    ]
-    if deadlines:
-        for d in deadlines:
-            flag = "OVERDUE" if d.due_date < today else "UPCOMING"
-            lines.append(f"- {flag}: {d.obligation} | {d.tax_type} | due {d.due_date:%d %b %Y} | {d.status} | Owner: {d.assigned_to or 'Unassigned'}")
-    else:
-        lines.append("- No outstanding tax-calendar deadlines within this reporting window.")
-
-    lines += ["", "2. PENDING CANCELLATION / ENDORSEMENT CASES", f"Open cases: {len(open_cases)}"]
-    if open_cases:
-        for c in open_cases:
-            age = max(0, (today - c.created_at.date()).days) if c.created_at else 0
-            lines.append(f"- {c.reference} | {c.customer_name} | {c.workflow_status} | {age} days old | Owner: {c.tax_owner or 'Unassigned'}")
-    else: lines.append("- No open cases.")
-
-    lines += ["", "3. PENDING EFD REQUESTS", f"Pending requests: {len(efd_pending)}"]
-    if efd_pending:
-        for e in efd_pending:
-            age = max(0, (today - e.created_at.date()).days) if e.created_at else 0
-            lines.append(f"- {e.reference} | {e.supplier_name} | {e.status} | {age} days old | Initiator: {e.requester_name}")
-    else: lines.append("- No pending EFD requests.")
-
-    lines += ["", "4. INVESTMENT WHT – MATURITIES / OUTSTANDING CERTIFICATES", f"Maturities through {horizon:%d %b %Y}: {len(wht_due)}"]
-    for w in wht_due:
-        lines.append(f"- {w.bank_name} | maturity {w.maturity_date:%d %b %Y} | WHT expected {w.expected_wht:,.2f} | actual {w.actual_wht:,.2f} | {w.status}")
-    if not wht_due: lines.append("- No investments maturing within the next 5 days.")
-    matured_open = InvestmentWHT.query.filter(InvestmentWHT.maturity_date <= today).all()
-    outstanding = [w for w in matured_open if w.outstanding_wht > 0 or not w.certificate_data]
-    lines.append(f"Matured investments requiring WHT/certificate follow-up: {len(outstanding)}")
-
-    lines += ["", "5. UNRESOLVED RECONCILIATION / OTHER TRACKED ISSUES", f"Open reconciliation exceptions: {len(unresolved)}"]
-    for x in unresolved:
-        age = max(0, (today - x.created_at.date()).days) if x.created_at else 0
-        lines.append(f"- {x.category} | {x.status} | {age} days old | Responsible: {x.responsible_officer or 'Unassigned'} | Due: {x.expected_resolution_date or 'Not set'}")
-    if not unresolved: lines.append("- No open bank-reconciliation exceptions.")
-
-    lines += ["", "6. SMART TO DO LIST"]
     tasks = SmartTodoTask.query.filter_by(user_id=user.id, planned_date=today).all()
     completed = sum(1 for t in tasks if t.status == "Completed")
     pending = sum(1 for t in tasks if t.status == "Pending")
-    lines.append(f"Planned: {len(tasks)} | Completed: {completed} | Pending: {pending} | Completion: {(completed / len(tasks) * 100):.0f}%" if tasks else "No tasks entered for today yet.")
-    if pending:
-        for t in tasks:
-            if t.status == "Pending": lines.append(f"- PENDING: {t.task_text} ({t.priority})")
-    closing = ("Please log in to CETTP and enter/update your planned activities for today." if now_local.hour == 8 else "Please update completed activities and provide follow-up on anything still outstanding before the end of the day.")
-    lines += ["", closing, "Please keep task statuses, tax deadlines, cases, EFD requests and reconciliation exceptions current in CETTP.", "CETTP Tax Compliance"]
-    return "\n".join(lines)
+    completion = round(completed / len(tasks) * 100) if tasks else 0
+
+    def age_days(record):
+        created = getattr(record, "created_at", None)
+        return max(0, (today - created.date()).days) if created else 0
+
+    def e(value):
+        return escape(str(value if value not in (None, "") else "—"))
+
+    def pill(label, tone="grey"):
+        palette = {"red": ("#FDECEC", "#A61B1B"), "amber": ("#FFF4D6", "#805600"),
+                   "green": ("#E8F5EC", "#176B35"), "blue": ("#EAF2FF", "#174EA6"),
+                   "grey": ("#F1F3F5", "#495057")}
+        bg, fg = palette.get(tone, palette["grey"])
+        return f'<span style="display:inline-block;padding:4px 8px;border-radius:12px;background:{bg};color:{fg};font-size:12px;font-weight:700;white-space:nowrap">{e(label)}</span>'
+
+    def table(headers, rows):
+        if not rows:
+            return '<p style="color:#687385;margin:8px 0">No items requiring attention.</p>'
+        th = ''.join(f'<th style="text-align:left;padding:9px 10px;background:#F3F6FA;color:#455468;font-size:12px">{e(h)}</th>' for h in headers)
+        body = ''.join('<tr>' + ''.join(f'<td style="padding:9px 10px;border-bottom:1px solid #E8EDF2;font-size:12px;vertical-align:top">{cell}</td>' for cell in row) + '</tr>' for row in rows)
+        return f'<div style="overflow-x:auto"><table role="presentation" cellpadding="0" cellspacing="0" style="width:100%;border-collapse:collapse"><thead><tr>{th}</tr></thead><tbody>{body}</tbody></table></div>'
+
+    tax_rows = []
+    for d in (overdue + due_soon)[:5]:
+        state = "OVERDUE" if d.due_date < today else "DUE SOON"
+        tax_rows.append([e(d.obligation), e(d.due_date.strftime("%d %b %Y")), pill(state, "red" if state == "OVERDUE" else "amber"), e(d.assigned_to or "Unassigned")])
+
+    case_rows = []
+    for c in open_cases[:5]:
+        case_rows.append([e(c.reference), e(c.customer_name), e(c.workflow_status), f'{age_days(c)} days', e(c.tax_owner or "Unassigned")])
+
+    efd_rows = []
+    for item in efd_pending[:5]:
+        efd_rows.append([e(item.reference), e(item.supplier_name), pill(item.status or "Pending", "amber"), f'{age_days(item)} days'])
+
+    wht_rows = []
+    for w in wht_followups[:5]:
+        reason = "WHT outstanding" if w.outstanding_wht > 0 else "Certificate pending"
+        if w.outstanding_wht > 0 and not w.certificate_data:
+            reason = "WHT & certificate outstanding"
+        wht_rows.append([e(w.bank_name), e(w.maturity_date.strftime("%d %b %Y")), f'{float(w.outstanding_wht):,.2f}', pill(reason, "red" if w.outstanding_wht > 0 else "amber")])
+
+    recon_rows = []
+    for item in unresolved[:5]:
+        recon_rows.append([e(item.category), e(item.status), f'{age_days(item)} days', e(item.responsible_officer or "Unassigned")])
+
+    if tasks:
+        todo_status = f"{completed}/{len(tasks)} completed · {pending} pending"
+        todo_detail = f"Completion: {completion}%"
+    else:
+        todo_status = "No tasks entered"
+        todo_detail = "Please enter today's planned activities."
+
+    metrics = [
+        (len(overdue), "OVERDUE TAX ITEMS", "red"),
+        (len(open_cases), "OPEN CASES", "amber" if open_cases else "green"),
+        (len(efd_pending), "EFD TO REVIEW", "amber" if efd_pending else "green"),
+        (len(wht_followups), "WHT FOLLOW-UPS", "red" if wht_followups else "green"),
+    ]
+    metric_html = ''.join(f'<td width="25%" style="padding:6px"><div style="background:#F4F7FB;border-radius:9px;padding:13px 8px;text-align:center"><div style="font-size:25px;font-weight:800;color:{"#B42318" if tone=="red" else "#805600" if tone=="amber" else "#176B35"};line-height:1.2">{count}</div><div style="font-size:10px;color:#526174;font-weight:700;letter-spacing:.3px">{label}</div></div></td>' for count, label, tone in metrics)
+
+    sections = [
+        ("Tax calendar", f'{len(overdue)} overdue · {len(due_soon)} due within 5 days', table(["Obligation", "Due date", "Status", "Owner"], tax_rows)),
+        ("Cancellation / endorsement cases", f'{len(open_cases)} open', table(["Reference", "Customer", "Stage", "Age", "Owner"], case_rows)),
+        ("EFD requests", f'{len(efd_pending)} awaiting action', table(["Reference", "Supplier", "Status", "Age"], efd_rows)),
+        ("Investment WHT", f'{len(wht_followups)} matured follow-ups', table(["Bank", "Maturity", "Outstanding WHT (TZS)", "Action"], wht_rows)),
+        ("Bank reconciliation", f'{len(unresolved)} unresolved exceptions', table(["Issue", "Status", "Age", "Owner"], recon_rows)),
+    ]
+    section_html = ''.join(f'<h3 style="font-size:15px;color:#1D3557;margin:22px 0 5px">{title} <span style="font-size:12px;font-weight:400;color:#64748B">· {summary}</span></h3>{content}' for title, summary, content in sections)
+    extra = lambda total, shown: f'<p style="font-size:11px;color:#687385;margin:5px 0 0">Showing {shown} of {total} items. Open CETTP for the complete register.</p>' if total > shown else ''
+    section_html += extra(len(overdue) + len(due_soon), len(tax_rows))
+    section_html += extra(len(open_cases), len(case_rows))
+    section_html += extra(len(efd_pending), len(efd_rows))
+    section_html += extra(len(wht_followups), len(wht_rows))
+    section_html += extra(len(unresolved), len(recon_rows))
+
+    html_body = f'''<!doctype html><html><body style="margin:0;padding:20px;background:#F4F6F9;font-family:Arial,Helvetica,sans-serif;color:#263445">
+    <div style="max-width:850px;margin:0 auto;background:#FFFFFF;border:1px solid #E5EAF0;border-radius:12px;overflow:hidden">
+      <div style="background:#17365D;padding:22px 24px;color:#FFFFFF"><div style="font-size:11px;letter-spacing:1.2px;font-weight:700;color:#C9D8EA">CETTP · TAX COMPLIANCE</div><h1 style="font-size:22px;margin:8px 0 4px">Daily Management Digest</h1><div style="font-size:13px;color:#DCE7F3">{e(period_label)} · Prepared {e(now_local.strftime('%A, %d %B %Y · %I:%M %p EAT'))}</div></div>
+      <div style="padding:20px 24px"><p style="font-size:14px;margin:0 0 12px;color:#526174">Management snapshot · Items requiring attention</p><table role="presentation" cellpadding="0" cellspacing="0" width="100%"><tr>{metric_html}</tr></table>
+      {section_html}
+      <div style="margin-top:22px;padding:15px 16px;background:#F1F6FC;border-left:4px solid #2D6AA6;border-radius:5px"><strong style="font-size:14px;color:#1D3557">Today's Smart To Do status</strong><div style="font-size:13px;margin-top:6px">{e(todo_status)} · {e(todo_detail)}</div></div>
+      <p style="font-size:12px;line-height:1.6;color:#526174;margin:18px 0 0">Please ensure outstanding items are assigned, updated and progressed. This is a management snapshot; use CETTP for full details and updates.</p>
+      <div style="border-top:1px solid #E8EDF2;margin-top:20px;padding-top:12px;font-size:11px;color:#7A8796">Automated notification · CETTP Tax Compliance</div></div></div></body></html>'''
+
+    plain = [f"CETTP DAILY MANAGEMENT DIGEST – {period_label}", f"Prepared: {now_local:%A, %d %B %Y %I:%M %p} EAT", "",
+             f"SUMMARY: {len(overdue)} overdue tax items | {len(open_cases)} open cases | {len(efd_pending)} EFD requests | {len(wht_followups)} WHT follow-ups | {len(unresolved)} reconciliation exceptions", ""]
+    for title, summary, _ in sections:
+        plain += [f"{title.upper()}: {summary}"]
+    plain += ["", f"SMART TO DO: {todo_status}. {todo_detail}", "", "Please ensure outstanding items are assigned, updated and progressed. Open CETTP for full details.", "CETTP Tax Compliance"]
+    return "\n".join(plain), html_body
 
 
 def send_management_digests(now_local):
@@ -130,9 +170,11 @@ def send_management_digests(now_local):
         event_key = f"management_digest_{slot}_{now_local.date().isoformat()}_{user.id}"
         if _already_sent(event_key, user.id):
             continue
-        body = _management_digest(user, now_local, "Morning overview" if slot == "morning" else "Evening overview")
-        ok, _ = send_user(user, f"CETTP Daily Management Digest – {slot.title()} Overview", body, event_key)
-        if ok: sent += 1
+        period = "Morning overview" if slot == "morning" else "Evening progress overview"
+        body, html_body = _management_digest(user, now_local, period)
+        ok, _ = send_user(user, f"CETTP Daily Management Digest – {slot.title()} Overview", body, event_key, html_body)
+        if ok:
+            sent += 1
     return sent
 
 
@@ -140,15 +182,12 @@ def run_smart_todo_reminders(now_utc=None):
     """Process all due Smart To Do emails once; safe for repeated scheduler calls."""
     now_utc = now_utc or datetime.utcnow()
     now_local = now_utc.replace(tzinfo=ZoneInfo("UTC")).astimezone(TZ)
-    names = day_names()
+    day_names()
     users = CETTPUser.query.filter(
         CETTPUser.active.is_(True), CETTPUser.role.in_(["tax", "admin"])
     ).all()
     stats = {"users": len(users), "morning": 0, "task_reminders": 0, "evening": 0}
 
-    # Morning planning prompt is included in the unified management digest below.
-
-    # Repeated reminders: first two hours after creation, then every two hours.
     due_tasks = SmartTodoTask.query.filter_by(status="Pending").filter(
         SmartTodoTask.created_at <= now_utc - timedelta(hours=2)
     ).all()
@@ -162,7 +201,7 @@ def run_smart_todo_reminders(now_utc=None):
         age_hours = max(2, int((now_utc - task.created_at).total_seconds() // 3600))
         event_key = f"task_reminder_{task.id}_{now_utc.strftime('%Y%m%d%H%M')}"
         ok, _ = send_user(
-            user, "Reminder: Smart to Do List – Task still pending",
+            user, "Reminder: Smart To Do List – Task still pending",
             f"Hello {user.full_name},\n\nThis is a reminder that the following task is still pending:\n\n{task.task_text}\nPriority: {task.priority}\nPlanned date: {task.planned_date:%d %B %Y}\nTime since added: approximately {age_hours} hours\n\nPlease update the task in CETTP. Reminders will continue every two hours until you mark it Completed.",
             event_key,
         )
@@ -172,9 +211,6 @@ def run_smart_todo_reminders(now_utc=None):
             db.session.commit()
             stats["task_reminders"] += 1
 
-    # Evening task progress is included in the unified management digest below.
-
-    # Unified portal overview is sent at the same morning/evening checkpoints.
     if now_local.hour in (8, 17):
         stats["management_digest"] = send_management_digests(now_local)
     return stats
