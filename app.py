@@ -6058,15 +6058,18 @@ def bank_recon_match(period_id):
         if len(tied)>1 or (len(candidates)>1 and best[0]-candidates[1][0]<8):
             # Preserve the leading candidate as a review proposal; never silently choose it.
             score,delta,g,reason,ref_match=best
-            proposal=BankReconMatch(period_id=period.id,method="Ambiguous candidate; "+reason,
+            ambiguity_reason=("Needs review: more than one candidate has the same ranking" if len(tied)>1
+                else "Needs review: another candidate scored within 8 points")
+            proposal=BankReconMatch(period_id=period.id,method=ambiguity_reason+"; "+reason,
                 confidence="Needs Review",amount=abs(_Decimal(str(b.amount))),created_by=session.get("actor_name"))
             db.session.add(proposal); db.session.flush()
             db.session.add_all([BankReconMatchItem(match_id=proposal.id,transaction_id=b.id),BankReconMatchItem(match_id=proposal.id,transaction_id=g.id)])
             b.match_status="Pending Review"; g.match_status="Pending Review"; used.add(g.id); proposed+=1
             continue
         score,delta,g,reason,ref_match=best
-        match=BankReconMatch(period_id=period.id,method="Intelligent score: "+reason,
-            confidence=("High Confidence" if score>=90 else "Medium Confidence" if score>=75 else "Auto Matched 60%+"),
+        needs_review=score<60 or len(tied)!=1
+        match=BankReconMatch(period_id=period.id,method=(("Needs review: confidence score below 60%; " if score<60 else "Intelligent score: ")+reason),
+            confidence=("Needs Review" if needs_review else "High Confidence" if score>=90 else "Medium Confidence" if score>=75 else "Auto Matched 60%+"),
             amount=abs(_Decimal(str(b.amount))),created_by=session.get("actor_name"))
         db.session.add(match); db.session.flush()
         db.session.add_all([BankReconMatchItem(match_id=match.id,transaction_id=b.id),BankReconMatchItem(match_id=match.id,transaction_id=g.id)])
@@ -6119,7 +6122,8 @@ def bank_recon_match(period_id):
                         found_indices=(i,j,positions[kpos]); break
         if found_indices is None: continue
         found=[eligible[i][3] for i in found_indices]
-        match=BankReconMatch(period_id=period.id,match_type="one-to-many",method="Exact total group; dates within tolerance",
+        match=BankReconMatch(period_id=period.id,match_type="one-to-many",
+            method="Needs review: one bank line equals the combined total of multiple GL/Cashbook lines; dates are within tolerance",
             confidence="Needs Review",amount=abs(_Decimal(str(b.amount))),created_by=session.get("actor_name"))
         db.session.add(match); db.session.flush()
         db.session.add(BankReconMatchItem(match_id=match.id,transaction_id=b.id))
@@ -6142,6 +6146,7 @@ def bank_recon_match_review(match_id):
     period=BankReconPeriod.query.get_or_404(match.period_id)
     if period.status in ("Approved","Locked"): abort(403)
     action=request.form.get("action")
+    reviewer_note=request.form.get("reviewer_note", "").strip()[:1000]
     if action not in ("Confirm","Reject"): abort(400)
     items=BankReconMatchItem.query.filter_by(match_id=match.id).all()
     txs=[BankReconTransaction.query.get(i.transaction_id) for i in items]
@@ -6154,7 +6159,7 @@ def bank_recon_match_review(match_id):
             if t: t.match_status="Unmatched"
         for i in items: db.session.delete(i)
         db.session.delete(match)
-    _bank_recon_audit(period.id,"Match "+action.lower(),f"Match {match_id}; {len(items)} transaction lines")
+    _bank_recon_audit(period.id,"Match "+action.lower(),f"Match {match_id}; {len(items)} transaction lines; proposal reason={match.method}; reviewer note={reviewer_note or 'Not provided'}")
     db.session.commit()
     flash("Match confirmed." if action=="Confirm" else "Match rejected and transactions returned to unmatched status.","success")
     return redirect(url_for("bank_recon_period",account_id=period.account_id,month=period.period))
@@ -6186,6 +6191,71 @@ def bank_recon_manual_match(period_id):
         _bank_recon_audit(period.id,"Manual match",f"Bank transaction {bank.id} matched with GL/Cashbook transaction {book.id}")
         db.session.commit(); flash("Manual match recorded.","success")
     return redirect(url_for("bank_recon_period",account_id=period.account_id,month=period.period))
+
+@app.route("/bank-reconciliation/period/<int:period_id>/manual-group-match", methods=["POST"])
+def bank_recon_manual_group_match(period_id):
+    """Confirm a controlled one-to-one, one-to-many or many-to-one allocation."""
+    _bank_recon_access()
+    period=BankReconPeriod.query.get_or_404(period_id)
+    if period.status in ("Approved","Locked"): abort(403)
+    bank_ids=list(dict.fromkeys(request.form.getlist("bank_transaction_ids", type=int)))
+    book_ids=list(dict.fromkeys(request.form.getlist("book_transaction_ids", type=int)))
+    explanation=request.form.get("match_explanation", "").strip()[:1000]
+    if not bank_ids or not book_ids or (len(bank_ids)>1 and len(book_ids)>1):
+        flash("Select one bank transaction and one or more GL lines, or one GL line and multiple bank transactions. Both sides are required.","danger")
+        return redirect(url_for("bank_recon_period",account_id=period.account_id,month=period.period))
+    ids=bank_ids+book_ids
+    txs=(BankReconTransaction.query.join(BankReconPeriod,BankReconTransaction.period_id==BankReconPeriod.id)
+        .filter(BankReconTransaction.id.in_(ids),BankReconPeriod.account_id==period.account_id,
+                BankReconPeriod.period<=period.period).all())
+    by_id={t.id:t for t in txs}
+    if len(by_id)!=len(ids):
+        flash("One or more selected transactions could not be found in this account or an earlier period.","danger")
+        return redirect(url_for("bank_recon_period",account_id=period.account_id,month=period.period))
+    bank_txs=[by_id[i] for i in bank_ids]; book_txs=[by_id[i] for i in book_ids]
+    if any(t.source_type!="BANK" for t in bank_txs) or any(t.source_type not in ("GL","CASHBOOK") for t in book_txs):
+        flash("Check the allocation: bank transactions must be on the bank side and GL/Cashbook transactions on the books side.","danger")
+        return redirect(url_for("bank_recon_period",account_id=period.account_id,month=period.period))
+    if any(t.match_status not in ("Unmatched","Pending Review") for t in txs):
+        flash("Only unmatched or pending-review transactions can be allocated. Already matched or resolved lines cannot be reused.","danger")
+        return redirect(url_for("bank_recon_period",account_id=period.account_id,month=period.period))
+    currencies={ (t.currency or "TZS").upper() for t in txs }
+    if len(currencies)>1:
+        flash("Manual allocation rejected: all selected transactions must use the same currency.","danger")
+        return redirect(url_for("bank_recon_period",account_id=period.account_id,month=period.period))
+    bank_total=sum((_Decimal(str(t.amount or 0)) for t in bank_txs),_Decimal("0.00"))
+    book_total=sum((_Decimal(str(t.amount or 0)) for t in book_txs),_Decimal("0.00"))
+    variance=bank_total+book_total
+    if abs(variance)>_Decimal("0.01") or bank_total*book_total>=0:
+        flash(f"Manual allocation rejected. Bank total {bank_total:,.2f} and GL/Cashbook total {book_total:,.2f} must be opposite in sign and equal in value. Difference: {variance:,.2f}.","danger")
+        return redirect(url_for("bank_recon_period",account_id=period.account_id,month=period.period))
+    # Remove any machine-generated proposals touched by the selected pending-review lines.
+    pending_ids=[t.id for t in txs if t.match_status=="Pending Review"]
+    if pending_ids:
+        proposal_ids={row.match_id for row in BankReconMatchItem.query.filter(BankReconMatchItem.transaction_id.in_(pending_ids)).all()}
+        for proposal in BankReconMatch.query.filter(BankReconMatch.id.in_(proposal_ids)).all() if proposal_ids else []:
+            proposal_items=BankReconMatchItem.query.filter_by(match_id=proposal.id).all()
+            linked_ids=[item.transaction_id for item in proposal_items]
+            for item in proposal_items: db.session.delete(item)
+            for linked in BankReconTransaction.query.filter(BankReconTransaction.id.in_(linked_ids),BankReconTransaction.match_status=="Pending Review").all():
+                linked.match_status="Unmatched"
+            _bank_recon_audit(period.id,"Review proposal replaced",f"Proposal {proposal.id} replaced by user allocation; reason: {proposal.method}")
+            db.session.delete(proposal)
+        db.session.flush()
+    match_type="one-to-one" if len(bank_txs)==1 and len(book_txs)==1 else ("one-to-many" if len(bank_txs)==1 else "many-to-one")
+    match=BankReconMatch(period_id=period.id,match_type=match_type,
+        method="Manual allocation confirmed"+(": "+explanation if explanation else ""),
+        confidence="User Confirmed",amount=abs(bank_total),created_by=session.get("actor_name"))
+    db.session.add(match); db.session.flush()
+    for tx in txs:
+        db.session.add(BankReconMatchItem(match_id=match.id,transaction_id=tx.id))
+        tx.match_status="Matched"
+    _bank_recon_audit(period.id,"Manual grouped match",
+        f"Match {match.id} ({match_type}); bank IDs={bank_ids}; GL/Cashbook IDs={book_ids}; bank total={bank_total}; books total={book_total}; difference={variance}; explanation={explanation or 'Not provided'}")
+    db.session.commit()
+    flash(f"Manual allocation confirmed: {len(bank_txs)} bank line(s) matched to {len(book_txs)} GL/Cashbook line(s).", "success")
+    return redirect(url_for("bank_recon_period",account_id=period.account_id,month=period.period))
+
 
 @app.route("/bank-reconciliation/transaction/<int:transaction_id>/resolve", methods=["POST"])
 def bank_recon_resolve_transaction(transaction_id):
