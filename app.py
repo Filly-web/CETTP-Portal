@@ -1,5 +1,6 @@
 import os
 import uuid
+import calendar as pycalendar
 from datetime import datetime, date, timedelta
 from zoneinfo import ZoneInfo
 from flask import Flask, render_template, request, redirect, url_for, flash, session, jsonify, send_file, abort
@@ -1093,9 +1094,16 @@ def smart_todo():
         func.date(SmartTodoTask.completed_at) == today).count()
     pending_count = sum(1 for t in tasks if t.status == "Pending")
     total_today = SmartTodoTask.query.filter_by(user_id=user_id, planned_date=today).count()
+    overdue_count = sum(1 for t in tasks if t.status == "Pending" and t.planned_date < today)
+    completion_rate = round((completed_today / total_today) * 100) if total_today else 0
+    month_weeks = pycalendar.Calendar(firstweekday=0).monthdayscalendar(today.year, today.month)
+    month_label = today.strftime("%B %Y")
+    task_days = sorted({t.planned_date.day for t in tasks if t.planned_date.year == today.year and t.planned_date.month == today.month})
     return render_template("smart_todo.html", tasks=tasks, today=today, nickname=nickname,
                            completed_today=completed_today, pending_count=pending_count,
-                           total_today=total_today, day_names=day_names)
+                           total_today=total_today, day_names=day_names,
+                           overdue_count=overdue_count, completion_rate=completion_rate,
+                           month_weeks=month_weeks, month_label=month_label, task_days=task_days)
 
 
 @app.route("/smart-to-do/<int:task_id>/complete", methods=["POST"])
