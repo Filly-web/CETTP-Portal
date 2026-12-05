@@ -5760,10 +5760,21 @@ def bank_recon_home():
     accounts=BankReconAccount.query.filter_by(active=True).order_by(BankReconAccount.account_name).all()
     periods=BankReconPeriod.query.filter_by(period=month).all()
     period_map={p.account_id:p for p in periods}
+    period_ids=[p.id for p in periods]
+    month_txs=BankReconTransaction.query.filter(BankReconTransaction.period_id.in_(period_ids)).all() if period_ids else []
+    matched_lines=sum(1 for t in month_txs if t.match_status=="Matched")
+    pending_review=sum(1 for t in month_txs if t.match_status=="Pending Review")
+    unmatched=sum(1 for t in month_txs if t.match_status in ("Unmatched","Exception"))
+    total_lines=len(month_txs)
+    open_exceptions=BankReconException.query.filter(BankReconException.period_id.in_(period_ids),BankReconException.status.notin_(["Resolved","Included in Reconciliation"])).count() if period_ids else 0
     stats={"accounts":len(accounts),"reconciled":sum(1 for p in periods if p.status in ("Reconciled","Approved","Locked")),
            "pending":sum(1 for p in periods if p.status not in ("Reconciled","Approved","Locked")),
-           "differences":sum(1 for p in periods if p.status=="Unreconciled")}
-    return render_template("bank_recon_home.html",accounts=accounts,period_map=period_map,month=month,stats=stats)
+           "differences":sum(1 for p in periods if p.status=="Unreconciled"),
+           "unmatched":unmatched,"suggested":pending_review,"matched":matched_lines,
+           "match_rate":round((matched_lines/total_lines)*100,1) if total_lines else 0,
+           "open_exceptions":open_exceptions,"transactions":total_lines}
+    attention_accounts=[a for a in accounts if (period_map.get(a.id) and period_map[a.id].status not in ("Reconciled","Approved","Locked"))][:4]
+    return render_template("bank_recon_home.html",accounts=accounts,period_map=period_map,month=month,stats=stats,attention_accounts=attention_accounts)
 
 @app.route("/bank-reconciliation/seed", methods=["POST"])
 def bank_recon_seed():

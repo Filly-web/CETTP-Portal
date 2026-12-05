@@ -1,6 +1,20 @@
 {% extends "base.html" %}{% block title %}{{ account.account_name }} · Bank Reconciliation{% endblock %}
 {% block content %}
 <style>
+/* V3.12.24 bank reconciliation workspace visual refresh */
+.page-heading{padding:1.15rem 1.25rem;background:linear-gradient(115deg,#f1f7f2 0%,#fff 72%);border:1px solid #e3ebe4;border-radius:17px;margin-bottom:1rem;}
+.page-heading .page-title{color:#1d422f;font-weight:760;letter-spacing:-.035em;}
+.panel{border:1px solid #e2e9e4!important;border-radius:16px!important;box-shadow:0 5px 18px rgba(28,62,43,.035);padding:1.15rem 1.2rem!important;}
+.panel h2{font-size:1.02rem;font-weight:750;color:#254333;}
+.metric-card{border:1px solid #e2e9e4;border-radius:15px;background:#fff;box-shadow:0 5px 18px rgba(28,62,43,.03);padding:1rem 1.1rem;}
+.metric-card .metric-top{color:#75837b;font-size:.8rem;}
+.metric-card .metric-value{font-size:1.75rem;font-weight:750;color:#204632;letter-spacing:-.035em;}
+.panel .form-control,.panel .form-select,.page-heading .btn{border-radius:9px;}
+.panel .btn{border-radius:9px;font-weight:600;}
+.panel .table thead th{font-size:.72rem;text-transform:uppercase;letter-spacing:.055em;color:#718078;background:#f5f8f5;white-space:nowrap;}
+.panel .table tbody td{font-size:.84rem;}
+.recon-exception-scroll,.recon-exceptions-scroll,.recon-matched-scroll{border-color:#e2e9e4!important;border-radius:12px!important;}
+.recon-exception-scroll thead th,.recon-exceptions-scroll thead th,.recon-matched-scroll .recon-sticky-head th{background:#f2f6f2!important;color:#52645a;}
 /* Keep bulk exception selection compact: approximately five transaction rows visible, with the remaining rows available by scrolling. */
 .recon-exception-scroll{max-height:350px;overflow-y:auto;overflow-x:auto;border:1px solid var(--bs-border-color);border-radius:.35rem;}
 .recon-exception-scroll table{margin-bottom:0;}
