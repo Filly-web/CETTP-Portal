@@ -5698,6 +5698,17 @@ def _bank_recon_pick(row, aliases):
         if key in lowered: return lowered[key]
     return None
 
+def _bank_recon_signed_amount(tx):
+    """Canonical cash impact: increases to cash are positive on both sources.
+    Bank = credit less debit; GL/Cashbook = debit less credit.
+    """
+    debit=_Decimal(str(getattr(tx, "debit", 0) or 0))
+    credit=_Decimal(str(getattr(tx, "credit", 0) or 0))
+    if debit != 0 or credit != 0:
+        return (credit-debit) if tx.source_type == "BANK" else (debit-credit)
+    return _Decimal(str(getattr(tx, "amount", 0) or 0))
+
+
 def _bank_recon_import_rows(period, source_type, filename, rows, is_opening_item=False):
     aliases={
       "date":["Transaction Date","Date","GL Date","Accounting Date","Posting Date","Document Date","Journal Date","Effective Date","TransactionDate","PostingDate","Trans Date","Trans Dt","Txn Date","Value Dt","Entry Date","Created Date"],
@@ -5723,16 +5734,29 @@ def _bank_recon_import_rows(period, source_type, filename, rows, is_opening_item
             debit=_bank_recon_money(_bank_recon_pick(row,aliases["debit"]))
             credit=_bank_recon_money(_bank_recon_pick(row,aliases["credit"]))
             amount_raw=_bank_recon_pick(row,aliases["amount"])
-            amount=_bank_recon_money(amount_raw) if amount_raw not in (None,"") else (credit-debit)
-            # Some ERP exports provide one signed amount plus a Dr/Cr indicator.
+            # Canonical cash-impact convention: bank credits and GL debits are positive.
             indicator=str(_bank_recon_pick(row,["Dr/Cr","Debit/Credit","D/C","Transaction Type","Entry Type","Indicator","DC Indicator"]) or "").strip().lower()
-            if amount_raw not in (None,"") and debit==0 and credit==0 and indicator:
+            if debit != 0 or credit != 0:
+                amount=(credit-debit) if source_type=="BANK" else (debit-credit)
+            elif amount_raw not in (None,""):
+                raw_amount=_bank_recon_money(amount_raw)
                 if indicator in ("dr","debit","d","withdrawal","payment"):
-                    amount=-abs(amount)
-                    debit=abs(_bank_recon_money(amount_raw))
+                    amount=-abs(raw_amount) if source_type=="BANK" else abs(raw_amount)
+                    debit=abs(raw_amount)
                 elif indicator in ("cr","credit","c","deposit","receipt"):
-                    amount=abs(amount)
-                    credit=abs(_bank_recon_money(amount_raw))
+                    amount=abs(raw_amount) if source_type=="BANK" else -abs(raw_amount)
+                    credit=abs(raw_amount)
+                else:
+                    # Amount-only files are expected to supply this canonical signed amount.
+                    amount=raw_amount
+                    if source_type=="BANK":
+                        if amount < 0: debit=abs(amount)
+                        else: credit=abs(amount)
+                    else:
+                        if amount > 0: debit=abs(amount)
+                        else: credit=abs(amount)
+            else:
+                amount=(credit-debit) if source_type=="BANK" else (debit-credit)
             if amount==0 and debit==0 and credit==0: continue
             ref=str(_bank_recon_pick(row,aliases["reference"]) or "").strip()
             desc=str(_bank_recon_pick(row,aliases["description"]) or "").strip()
@@ -5925,13 +5949,15 @@ def bank_recon_period(account_id):
     page_txs=filtered_txs
     page_exceptions=exceptions_all
     manual_match_txs=all_txs+[t for t in carryforward_open if t.period_id != period.id]
+    manual_match_amounts={t.id: float(_bank_recon_signed_amount(t)) for t in manual_match_txs}
+    transaction_signed_amounts={t.id: float(_bank_recon_signed_amount(t)) for t in manual_match_txs}
     return render_template("bank_recon_period.html",account=account,period=period,txs=page_txs,all_txs=all_txs,
-        exceptions=page_exceptions,matches=matches,matched_groups=matched_groups,carryforward_open=carryforward_open,manual_match_txs=manual_match_txs,
+        exceptions=page_exceptions,matches=matches,matched_groups=matched_groups,carryforward_open=carryforward_open,manual_match_txs=manual_match_txs,manual_match_amounts=manual_match_amounts,transaction_signed_amounts=transaction_signed_amounts,
         opening_outstanding=opening_items,cleared_prior=cleared_prior,
-        opening_bank_amount=sum((_Decimal(str(t.amount or 0)) for t in opening_items if t.source_type=="BANK"),_Decimal("0.00")),
-        opening_book_amount=sum((_Decimal(str(t.amount or 0)) for t in opening_items if t.source_type in ("GL","CASHBOOK")),_Decimal("0.00")),
-        cleared_bank_amount=sum((_Decimal(str(t.amount or 0)) for t in cleared_prior if t.source_type=="BANK"),_Decimal("0.00")),
-        cleared_book_amount=sum((_Decimal(str(t.amount or 0)) for t in cleared_prior if t.source_type in ("GL","CASHBOOK")),_Decimal("0.00")),
+        opening_bank_amount=sum((_bank_recon_signed_amount(t) for t in opening_items if t.source_type=="BANK"),_Decimal("0.00")),
+        opening_book_amount=sum((_bank_recon_signed_amount(t) for t in opening_items if t.source_type in ("GL","CASHBOOK")),_Decimal("0.00")),
+        cleared_bank_amount=sum((_bank_recon_signed_amount(t) for t in cleared_prior if t.source_type=="BANK"),_Decimal("0.00")),
+        cleared_book_amount=sum((_bank_recon_signed_amount(t) for t in cleared_prior if t.source_type in ("GL","CASHBOOK")),_Decimal("0.00")),
         new_unmatched=[t for t in all_txs if not t.is_opening_item and t.match_status not in ("Matched","Resolved")],
         bank_count=bank_count,book_count=book_count,matched_count=matched_count,
         unmatched_count=unmatched_count,current_view=view,categories=BANK_RECON_EXCEPTION_CATEGORIES,
@@ -5952,8 +5978,8 @@ def _bank_recon_candidate_score(bank_tx, book_tx, tolerance):
     """Score a bank-to-cashbook candidate using independent evidence; amount/direction is mandatory."""
     if bank_tx.currency and book_tx.currency and bank_tx.currency.upper()!=book_tx.currency.upper():
         return None
-    ba=_Decimal(str(bank_tx.amount or 0)); ga=_Decimal(str(book_tx.amount or 0))
-    if abs(ba+ga)>_Decimal("0.01"):
+    ba=_bank_recon_signed_amount(bank_tx); ga=_bank_recon_signed_amount(book_tx)
+    if abs(ba-ga)>_Decimal("0.01"):
         return None
     delta=abs((bank_tx.transaction_date-book_tx.transaction_date).days)
     ref_match=bool(bank_tx.normalized_reference and book_tx.normalized_reference and bank_tx.normalized_reference==book_tx.normalized_reference)
@@ -5970,7 +5996,7 @@ def _bank_recon_candidate_score(bank_tx, book_tx, tolerance):
     date_score=max(0,20-(delta*20/max(1,tolerance or 1))) if delta<=tolerance else 0
     desc_score=5*desc
     score=50+date_score+(15 if ref_match else 0)+(15 if cheque_match else 0)+(10 if cp_match else 0)+desc_score
-    reasons=["Exact amount", "Opposite debit/credit direction", ("Same date" if delta==0 else f"Date difference: {delta} day(s)")]
+    reasons=["Equal cash-impact amount", "Correct correspondence: GL debit ↔ Bank credit; GL credit ↔ Bank debit", ("Same date" if delta==0 else f"Date difference: {delta} day(s)")]
     if ref_match: reasons.append("Reference number agrees")
     if cheque_match: reasons.append("Cheque number agrees")
     if cp_match: reasons.append("Counterparty agrees")
@@ -6029,18 +6055,18 @@ def bank_recon_match(period_id):
         BankReconTransaction.source_type.in_(["GL","CASHBOOK"]),BankReconTransaction.match_status=="Unmatched").order_by(BankReconTransaction.transaction_date).all()
     used=set(); made=0; proposed=0
     # Index book transactions by signed cents so we only score amount-compatible candidates.
-    # The scorer requires exact opposite amounts (within one cent), so scanning every GL row
+    # The scorer requires equal cash-impact amounts (within one cent), so scanning every GL row
     # for every bank row is unnecessary and becomes prohibitively slow on large periods.
     from collections import defaultdict
     book_amount_index=defaultdict(list)
     def _amount_cents(value):
         return int((_Decimal(str(value or 0))*100).quantize(_Decimal("1")))
     for g in books:
-        book_amount_index[_amount_cents(g.amount)].append(g)
+        book_amount_index[_amount_cents(_bank_recon_signed_amount(g))].append(g)
     # First pass: score one-to-one candidates; references are supporting evidence only.
     for b in bank:
         candidates=[]
-        target=-_amount_cents(b.amount)
+        target=_amount_cents(_bank_recon_signed_amount(b))
         amount_pool=[]
         for cents in (target-1,target,target+1):
             amount_pool.extend(book_amount_index.get(cents,()))
@@ -6086,14 +6112,14 @@ def bank_recon_match(period_id):
     remaining_books=[g for g in books if g.id not in used and g.match_status=="Unmatched"]
     for b in bank:
         if b.match_status!="Unmatched": continue
-        b_cents=_amount_cents(b.amount)
+        b_cents=_amount_cents(_bank_recon_signed_amount(b))
         eligible=[]
         for g in remaining_books:
             if g.id in used: continue
             if abs((b.transaction_date-g.transaction_date).days)>max(tolerance,3): continue
             if b.currency and g.currency and b.currency.upper()!=g.currency.upper(): continue
-            g_cents=_amount_cents(g.amount)
-            if b_cents*g_cents>=0: continue
+            g_cents=_amount_cents(_bank_recon_signed_amount(g))
+            if b_cents*g_cents<=0: continue
             eligible.append((abs((b.transaction_date-g.transaction_date).days),-abs(g_cents),g.id,g,g_cents))
         # Keep the nearest / largest plausible entries; group proposals always require review.
         eligible.sort(key=lambda x:(x[0],x[1],x[2]))
@@ -6105,7 +6131,7 @@ def bank_recon_match(period_id):
         found_indices=None
         # Exact pairs in O(n), using integer cents.
         for i,amount in enumerate(cents_values):
-            need=-b_cents-amount
+            need=b_cents-amount
             positions=indices_by_cents.get(need,())
             j=bisect_right(positions,i)
             if j<len(positions):
@@ -6115,7 +6141,7 @@ def bank_recon_match(period_id):
             for i in range(len(cents_values)-2):
                 if found_indices is not None: break
                 for j in range(i+1,len(cents_values)-1):
-                    need=-b_cents-cents_values[i]-cents_values[j]
+                    need=b_cents-cents_values[i]-cents_values[j]
                     positions=indices_by_cents.get(need,())
                     kpos=bisect_right(positions,j)
                     if kpos<len(positions):
@@ -6132,6 +6158,52 @@ def bank_recon_match(period_id):
             g.match_status="Pending Review"; used.add(g.id)
             if g in remaining_books: remaining_books.remove(g)
         b.match_status="Pending Review"; proposed+=1
+    # Reverse grouped pass: two or three bank lines may collectively equal one GL line.
+    # These are proposals only and always require user confirmation.
+    remaining_banks=[b for b in bank if b.match_status=="Unmatched"]
+    for g in remaining_books:
+        if g.match_status!="Unmatched": continue
+        g_cents=_amount_cents(_bank_recon_signed_amount(g))
+        eligible=[]
+        for b in remaining_banks:
+            if b.match_status!="Unmatched": continue
+            if abs((g.transaction_date-b.transaction_date).days)>max(tolerance,3): continue
+            if g.currency and b.currency and g.currency.upper()!=b.currency.upper(): continue
+            b_cents=_amount_cents(_bank_recon_signed_amount(b))
+            if g_cents*b_cents<=0: continue
+            eligible.append((abs((g.transaction_date-b.transaction_date).days),-abs(b_cents),b.id,b,b_cents))
+        eligible.sort(key=lambda x:(x[0],x[1],x[2])); eligible=eligible[:25]
+        if len(eligible)<2: continue
+        cents_values=[x[4] for x in eligible]
+        indices_by_cents=defaultdict(list)
+        for idx,cents in enumerate(cents_values): indices_by_cents[cents].append(idx)
+        found_indices=None
+        for i,amount in enumerate(cents_values):
+            need=g_cents-amount
+            positions=indices_by_cents.get(need,())
+            j=bisect_right(positions,i)
+            if j<len(positions): found_indices=(i,positions[j]); break
+        if found_indices is None:
+            for i in range(len(cents_values)-2):
+                if found_indices is not None: break
+                for j in range(i+1,len(cents_values)-1):
+                    need=g_cents-cents_values[i]-cents_values[j]
+                    positions=indices_by_cents.get(need,())
+                    kpos=bisect_right(positions,j)
+                    if kpos<len(positions): found_indices=(i,j,positions[kpos]); break
+        if found_indices is None: continue
+        found=[eligible[i][3] for i in found_indices]
+        proposal=BankReconMatch(period_id=period.id,match_type="many-to-one",
+            method="Needs review: combined total of multiple bank lines equals one GL/Cashbook line; dates are within tolerance",
+            confidence="Needs Review",amount=abs(_bank_recon_signed_amount(g)),created_by=session.get("actor_name"))
+        db.session.add(proposal); db.session.flush()
+        db.session.add(BankReconMatchItem(match_id=proposal.id,transaction_id=g.id))
+        g.match_status="Pending Review"
+        for b in found:
+            db.session.add(BankReconMatchItem(match_id=proposal.id,transaction_id=b.id))
+            b.match_status="Pending Review"
+            if b in remaining_banks: remaining_banks.remove(b)
+        proposed+=1
     period.status="Pending Review" if proposed else "Matching in Progress"
     prior_matched=sum(1 for t in bank+books if t.period_id!=period.id and t.match_status=="Matched")
     _bank_recon_audit(period.id,"Intelligent matching",f"{made} one-to-one matches/proposals; {proposed} requiring review; {prior_matched} prior-period lines cleared; date tolerance {tolerance} days; criteria: amount, direction, date, reference, cheque, narration and counterparty")
@@ -6252,11 +6324,11 @@ def bank_recon_manual_match(period_id):
         .filter(BankReconTransaction.id==book_id,BankReconPeriod.account_id==period.account_id,
             BankReconPeriod.period<=period.period,BankReconTransaction.source_type.in_(["GL","CASHBOOK"]),
             BankReconTransaction.match_status=="Unmatched").first_or_404())
-    if bank.currency!=book.currency or abs(_Decimal(str(bank.amount))+_Decimal(str(book.amount)))>_Decimal("0.01"):
+    if bank.currency!=book.currency or abs(_bank_recon_signed_amount(bank)-_bank_recon_signed_amount(book))>_Decimal("0.01"):
         flash("Manual match rejected: amounts, currency or debit/credit direction do not agree. Resolve the difference before matching.","danger")
     else:
         match=BankReconMatch(period_id=period.id,method="Manual match confirmed by authorised user",confidence="User Confirmed",
-            amount=abs(_Decimal(str(bank.amount))),created_by=session.get("actor_name"))
+            amount=abs(_bank_recon_signed_amount(bank)),created_by=session.get("actor_name"))
         db.session.add(match); db.session.flush()
         db.session.add_all([BankReconMatchItem(match_id=match.id,transaction_id=bank.id),BankReconMatchItem(match_id=match.id,transaction_id=book.id)])
         bank.match_status="Matched"; book.match_status="Matched"
@@ -6295,11 +6367,11 @@ def bank_recon_manual_group_match(period_id):
     if len(currencies)>1:
         flash("Manual allocation rejected: all selected transactions must use the same currency.","danger")
         return redirect(url_for("bank_recon_period",account_id=period.account_id,month=period.period))
-    bank_total=sum((_Decimal(str(t.amount or 0)) for t in bank_txs),_Decimal("0.00"))
-    book_total=sum((_Decimal(str(t.amount or 0)) for t in book_txs),_Decimal("0.00"))
-    variance=bank_total+book_total
-    if abs(variance)>_Decimal("0.01") or bank_total*book_total>=0:
-        flash(f"Manual allocation rejected. Bank total {bank_total:,.2f} and GL/Cashbook total {book_total:,.2f} must be opposite in sign and equal in value. Difference: {variance:,.2f}.","danger")
+    bank_total=sum((_bank_recon_signed_amount(t) for t in bank_txs),_Decimal("0.00"))
+    book_total=sum((_bank_recon_signed_amount(t) for t in book_txs),_Decimal("0.00"))
+    variance=bank_total-book_total
+    if abs(variance)>_Decimal("0.01"):
+        flash(f"Manual allocation rejected. Bank cash-impact total {bank_total:,.2f} and GL/Cashbook cash-impact total {book_total:,.2f} must agree. Difference: {variance:,.2f}.","danger")
         return redirect(url_for("bank_recon_period",account_id=period.account_id,month=period.period))
     # Remove any machine-generated proposals touched by the selected pending-review lines.
     pending_ids=[t.id for t in txs if t.match_status=="Pending Review"]
@@ -6450,12 +6522,12 @@ def bank_recon_statement(period_id):
     book_closing=period.book_closing if period.book_closing is not None else next((t.running_balance for t in reversed(books) if t.running_balance is not None),None)
     bank_unmatched=[t for t in bank if t.match_status not in ("Matched","Resolved")]
     book_unmatched=[t for t in books if t.match_status not in ("Matched","Resolved")]
-    bank_only_net=sum((_Decimal(str(t.amount or 0)) for t in bank_unmatched),_Decimal("0.00"))
-    book_only_net=sum((_Decimal(str(t.amount or 0)) for t in book_unmatched),_Decimal("0.00"))
-    adjusted_bank=(None if bank_closing is None else _Decimal(str(bank_closing))-book_only_net)
+    bank_only_net=sum((_bank_recon_signed_amount(t) for t in bank_unmatched),_Decimal("0.00"))
+    book_only_net=sum((_bank_recon_signed_amount(t) for t in book_unmatched),_Decimal("0.00"))
+    adjusted_bank=(None if bank_closing is None else _Decimal(str(bank_closing))+book_only_net)
     adjusted_books=(None if book_closing is None else _Decimal(str(book_closing))+bank_only_net)
     difference=(None if adjusted_bank is None or adjusted_books is None else adjusted_bank-adjusted_books)
-    matched_bank_total=sum((abs(_Decimal(str(t.amount or 0))) for t in bank if t.match_status=="Matched"),_Decimal("0.00"))
+    matched_bank_total=sum((abs(_bank_recon_signed_amount(t)) for t in bank if t.match_status=="Matched"),_Decimal("0.00"))
     exceptions=BankReconException.query.filter_by(period_id=period.id).all()
     prior_ids=[r.id for r in BankReconPeriod.query.filter(BankReconPeriod.account_id==period.account_id,BankReconPeriod.period<period.period).all()]
     prior_txs=BankReconTransaction.query.filter(BankReconTransaction.period_id.in_(prior_ids)).all() if prior_ids else []
@@ -6471,9 +6543,9 @@ def bank_recon_statement(period_id):
     carry_open=[t for t in prior_txs if t.match_status not in ("Matched","Resolved")] + [t for t in imported_opening if t.match_status not in ("Matched","Resolved")]
     bank_unmatched += [t for t in carry_open if t.period_id != period.id and t.source_type=="BANK"]
     book_unmatched += [t for t in carry_open if t.period_id != period.id and t.source_type in ("GL","CASHBOOK")]
-    bank_only_net=sum((_Decimal(str(t.amount or 0)) for t in bank_unmatched),_Decimal("0.00"))
-    book_only_net=sum((_Decimal(str(t.amount or 0)) for t in book_unmatched),_Decimal("0.00"))
-    adjusted_bank=(None if bank_closing is None else _Decimal(str(bank_closing))-book_only_net)
+    bank_only_net=sum((_bank_recon_signed_amount(t) for t in bank_unmatched),_Decimal("0.00"))
+    book_only_net=sum((_bank_recon_signed_amount(t) for t in book_unmatched),_Decimal("0.00"))
+    adjusted_bank=(None if bank_closing is None else _Decimal(str(bank_closing))+book_only_net)
     adjusted_books=(None if book_closing is None else _Decimal(str(book_closing))+bank_only_net)
     difference=(None if adjusted_bank is None or adjusted_books is None else adjusted_bank-adjusted_books)
     outstanding_all=carry_open+[t for t in txs if not t.is_opening_item and t.match_status not in ("Matched","Resolved")]
@@ -6482,20 +6554,21 @@ def bank_recon_statement(period_id):
     for t in outstanding_all:
         age=max(0,(today-t.transaction_date).days)
         aging_buckets["0–30 days" if age<=30 else "31–60 days" if age<=60 else "61–90 days" if age<=90 else "Over 90 days"]+=1
+    transaction_signed_amounts={t.id: float(_bank_recon_signed_amount(t)) for t in {x.id: x for x in bank_unmatched+book_unmatched+outstanding_all}.values()}
     return render_template("bank_recon_statement.html",period=period,account=BankReconAccount.query.get(period.account_id),
         bank_closing=bank_closing,book_closing=book_closing,bank_unmatched=bank_unmatched,book_unmatched=book_unmatched,
-        exceptions=exceptions,difference=difference,adjusted_bank=adjusted_bank,adjusted_books=adjusted_books,
+        exceptions=exceptions,difference=difference,adjusted_bank=adjusted_bank,adjusted_books=adjusted_books,transaction_signed_amounts=transaction_signed_amounts,
         bank_only_net=bank_only_net,book_only_net=book_only_net,matched_bank_total=matched_bank_total,
         opening_items=opening_items,cleared_prior=cleared_prior,carry_open=carry_open,
-        opening_bank_amount=sum((_Decimal(str(t.amount or 0)) for t in opening_items if t.source_type=="BANK"),_Decimal("0.00")),
-        opening_book_amount=sum((_Decimal(str(t.amount or 0)) for t in opening_items if t.source_type in ("GL","CASHBOOK")),_Decimal("0.00")),
-        cleared_bank_amount=sum((_Decimal(str(t.amount or 0)) for t in cleared_prior if t.source_type=="BANK"),_Decimal("0.00")),
-        cleared_book_amount=sum((_Decimal(str(t.amount or 0)) for t in cleared_prior if t.source_type in ("GL","CASHBOOK")),_Decimal("0.00")),
+        opening_bank_amount=sum((_bank_recon_signed_amount(t) for t in opening_items if t.source_type=="BANK"),_Decimal("0.00")),
+        opening_book_amount=sum((_bank_recon_signed_amount(t) for t in opening_items if t.source_type in ("GL","CASHBOOK")),_Decimal("0.00")),
+        cleared_bank_amount=sum((_bank_recon_signed_amount(t) for t in cleared_prior if t.source_type=="BANK"),_Decimal("0.00")),
+        cleared_book_amount=sum((_bank_recon_signed_amount(t) for t in cleared_prior if t.source_type in ("GL","CASHBOOK")),_Decimal("0.00")),
         new_unmatched=[t for t in txs if not t.is_opening_item and t.match_status not in ("Matched","Resolved")],outstanding_all=outstanding_all,
-        closing_bank_amount=sum((_Decimal(str(t.amount or 0)) for t in outstanding_all if t.source_type=="BANK"),_Decimal("0.00")),
-        closing_book_amount=sum((_Decimal(str(t.amount or 0)) for t in outstanding_all if t.source_type in ("GL","CASHBOOK")),_Decimal("0.00")),
-        new_bank_amount=sum((_Decimal(str(t.amount or 0)) for t in txs if not t.is_opening_item and t.match_status not in ("Matched","Resolved") and t.source_type=="BANK"),_Decimal("0.00")),
-        new_book_amount=sum((_Decimal(str(t.amount or 0)) for t in txs if not t.is_opening_item and t.match_status not in ("Matched","Resolved") and t.source_type in ("GL","CASHBOOK")),_Decimal("0.00")),
+        closing_bank_amount=sum((_bank_recon_signed_amount(t) for t in outstanding_all if t.source_type=="BANK"),_Decimal("0.00")),
+        closing_book_amount=sum((_bank_recon_signed_amount(t) for t in outstanding_all if t.source_type in ("GL","CASHBOOK")),_Decimal("0.00")),
+        new_bank_amount=sum((_bank_recon_signed_amount(t) for t in txs if not t.is_opening_item and t.match_status not in ("Matched","Resolved") and t.source_type=="BANK"),_Decimal("0.00")),
+        new_book_amount=sum((_bank_recon_signed_amount(t) for t in txs if not t.is_opening_item and t.match_status not in ("Matched","Resolved") and t.source_type in ("GL","CASHBOOK")),_Decimal("0.00")),
         aging_buckets=aging_buckets,today_date=date.today())
 
 @app.route("/bank-reconciliation/period/<int:period_id>/submit", methods=["POST"])
@@ -6604,23 +6677,28 @@ def bank_recon_export(period_id):
     books=[t for t in txs if t.source_type in ("GL","CASHBOOK")]
     bank_closing=p.bank_closing if p.bank_closing is not None else next((t.running_balance for t in reversed(bank) if t.running_balance is not None),None)
     book_closing=p.book_closing if p.book_closing is not None else next((t.running_balance for t in reversed(books) if t.running_balance is not None),None)
-    bank_unmatched=[t for t in bank if t.match_status not in ("Matched","Resolved")]
-    book_unmatched=[t for t in books if t.match_status not in ("Matched","Resolved")]
-    bank_only_net=sum((_Decimal(str(t.amount or 0)) for t in bank_unmatched),_Decimal("0.00"))
-    book_only_net=sum((_Decimal(str(t.amount or 0)) for t in book_unmatched),_Decimal("0.00"))
-    adjusted_bank=None if bank_closing is None else _Decimal(str(bank_closing))-book_only_net
+    # Include open outstanding items carried forward from earlier periods.
+    account_periods=BankReconPeriod.query.filter(BankReconPeriod.account_id==p.account_id, BankReconPeriod.period<=p.period).all()
+    account_period_ids=[x.id for x in account_periods]
+    all_account_open=BankReconTransaction.query.filter(BankReconTransaction.period_id.in_(account_period_ids),BankReconTransaction.match_status.notin_(["Matched","Resolved"])).all() if account_period_ids else []
+    bank_unmatched=[t for t in all_account_open if t.source_type=="BANK"]
+    book_unmatched=[t for t in all_account_open if t.source_type in ("GL","CASHBOOK")]
+    bank_only_net=sum((_bank_recon_signed_amount(t) for t in bank_unmatched),_Decimal("0.00"))
+    book_only_net=sum((_bank_recon_signed_amount(t) for t in book_unmatched),_Decimal("0.00"))
+    adjusted_bank=None if bank_closing is None else _Decimal(str(bank_closing))+book_only_net
     adjusted_books=None if book_closing is None else _Decimal(str(book_closing))+bank_only_net
     difference=None if adjusted_bank is None or adjusted_books is None else adjusted_bank-adjusted_books
     exceptions=BankReconException.query.filter_by(period_id=p.id).order_by(BankReconException.created_at).all()
     wb=Workbook(); ws=wb.active; ws.title="Reconciliation Statement"
     ws.append(["BANK RECONCILIATION STATEMENT"]); ws.append(["Bank",account.bank_name or account.account_name]); ws.append(["Account",account.account_number]); ws.append(["GL Account Code",account.gl_account_code or ""]); ws.append(["Period",p.period]); ws.append(["Status",p.status]); ws.append([])
     ws.append(["Bank statement closing balance",float(bank_closing) if bank_closing is not None else "Not provided"])
-    ws.append(["Add / (less): unmatched bank transactions (net)",float(bank_only_net)])
+    ws.append(["Add / (less): GL-only transactions not yet reflected by bank",float(book_only_net)])
     ws.append(["Adjusted bank balance",float(adjusted_bank) if adjusted_bank is not None else "Not available"])
     ws.append([]); ws.append(["GL closing balance",float(book_closing) if book_closing is not None else "Not provided"])
-    ws.append(["Less / (add): unmatched GL/Cashbook transactions (net)",float(book_only_net)])
+    ws.append(["Add / (less): Bank-only transactions not yet recorded in GL",float(bank_only_net)])
     ws.append(["Adjusted GL balance",float(adjusted_books) if adjusted_books is not None else "Not available"])
-    ws.append(["Unreconciled difference",float(difference) if difference is not None else "Not available"])
+    ws.append(["Unreconciled difference (adjusted bank less adjusted GL)",float(difference) if difference is not None else "Not available"])
+    ws.append(["Reconciliation result",("BALANCED" if difference is not None and abs(difference)<=0.01 else "VARIANCE – INVESTIGATION REQUIRED" if difference is not None else "INSUFFICIENT BALANCE DATA")])
     ws.append([]); ws.append(["Bank opening balance",float(p.bank_opening) if p.bank_opening is not None else ""])
     ws.append(["GL opening balance",float(p.book_opening) if p.book_opening is not None else ""])
     ws.append(["Matched transaction lines",sum(1 for t in txs if t.match_status=="Matched")])
@@ -6639,25 +6717,25 @@ def bank_recon_export(period_id):
     cleared_lines=[t for t in prior_lines if t.id in cleared_ids and t.match_status in ("Matched","Resolved")] + [t for t in imported_opening_lines if t.match_status in ("Matched","Resolved")]
     closing_lines=[t for t in prior_lines if t.match_status not in ("Matched","Resolved")]+[t for t in txs if t.match_status not in ("Matched","Resolved")]
     ws.append(["Opening outstanding items (prior periods)",len(opening_lines)])
-    ws.append(["Opening outstanding – Bank signed amount",float(sum((_Decimal(str(t.amount or 0)) for t in opening_lines if t.source_type=="BANK"),_Decimal("0.00")))])
-    ws.append(["Opening outstanding – Cashbook/GL signed amount",float(sum((_Decimal(str(t.amount or 0)) for t in opening_lines if t.source_type in ("GL","CASHBOOK")),_Decimal("0.00")))])
+    ws.append(["Opening outstanding – Bank signed amount",float(sum((_bank_recon_signed_amount(t) for t in opening_lines if t.source_type=="BANK"),_Decimal("0.00")))])
+    ws.append(["Opening outstanding – Cashbook/GL signed amount",float(sum((_bank_recon_signed_amount(t) for t in opening_lines if t.source_type in ("GL","CASHBOOK")),_Decimal("0.00")))])
     ws.append(["Prior-period items cleared this period",len(cleared_lines)])
-    ws.append(["Cleared – Bank signed amount",float(sum((_Decimal(str(t.amount or 0)) for t in cleared_lines if t.source_type=="BANK"),_Decimal("0.00")))])
-    ws.append(["Cleared – Cashbook/GL signed amount",float(sum((_Decimal(str(t.amount or 0)) for t in cleared_lines if t.source_type in ("GL","CASHBOOK")),_Decimal("0.00")))])
+    ws.append(["Cleared – Bank signed amount",float(sum((_bank_recon_signed_amount(t) for t in cleared_lines if t.source_type=="BANK"),_Decimal("0.00")))])
+    ws.append(["Cleared – Cashbook/GL signed amount",float(sum((_bank_recon_signed_amount(t) for t in cleared_lines if t.source_type in ("GL","CASHBOOK")),_Decimal("0.00")))])
     new_lines=[t for t in txs if not t.is_opening_item and t.match_status not in ("Matched","Resolved")]
     ws.append(["New unreconciled items identified this period",len(new_lines)])
-    ws.append(["New unreconciled – Bank signed amount",float(sum((_Decimal(str(t.amount or 0)) for t in new_lines if t.source_type=="BANK"),_Decimal("0.00")))])
-    ws.append(["New unreconciled – Cashbook/GL signed amount",float(sum((_Decimal(str(t.amount or 0)) for t in new_lines if t.source_type in ("GL","CASHBOOK")),_Decimal("0.00")))])
+    ws.append(["New unreconciled – Bank signed amount",float(sum((_bank_recon_signed_amount(t) for t in new_lines if t.source_type=="BANK"),_Decimal("0.00")))])
+    ws.append(["New unreconciled – Cashbook/GL signed amount",float(sum((_bank_recon_signed_amount(t) for t in new_lines if t.source_type in ("GL","CASHBOOK")),_Decimal("0.00")))])
     ws.append(["Closing outstanding items",len(closing_lines)])
-    ws.append(["Closing outstanding – Bank signed amount",float(sum((_Decimal(str(t.amount or 0)) for t in closing_lines if t.source_type=="BANK"),_Decimal("0.00")))])
-    ws.append(["Closing outstanding – Cashbook/GL signed amount",float(sum((_Decimal(str(t.amount or 0)) for t in closing_lines if t.source_type in ("GL","CASHBOOK")),_Decimal("0.00")))])
+    ws.append(["Closing outstanding – Bank signed amount",float(sum((_bank_recon_signed_amount(t) for t in closing_lines if t.source_type=="BANK"),_Decimal("0.00")))])
+    ws.append(["Closing outstanding – Cashbook/GL signed amount",float(sum((_bank_recon_signed_amount(t) for t in closing_lines if t.source_type in ("GL","CASHBOOK")),_Decimal("0.00")))])
     ws.freeze_panes="A8"; ws.column_dimensions['A'].width=58; ws.column_dimensions['B'].width=28
 
     # Dedicated matched report: explicitly show gross amount and debit/credit on BOTH sides.
     def _export_side_amounts(t):
         if not t: return (None,None,None)
         debit=_Decimal(str(t.debit or 0)); credit=_Decimal(str(t.credit or 0))
-        signed=_Decimal(str(t.amount or 0))
+        signed=_bank_recon_signed_amount(t)
         if debit==0 and credit==0 and signed!=0:
             # Bank signed amount is credit less debit; GL/Cashbook is debit less credit.
             if t.source_type=="BANK":
@@ -6818,10 +6896,10 @@ def bank_recon_export(period_id):
     # Build the required final workbook structure (exactly eight worksheets).
     # Bank signed convention: credit positive/debit negative. GL convention: debit positive/credit negative.
     note_specs = [
-        ("Note 1 – Bank Credits not in GL", [t for t in open_lines if t.source_type == "BANK" and _Decimal(str(t.amount or 0)) > 0]),
-        ("Note 2 – GL Credits not in Bank", [t for t in open_lines if t.source_type in ("GL", "CASHBOOK") and _Decimal(str(t.amount or 0)) < 0]),
-        ("Note 3 – Bank Debits not in GL", [t for t in open_lines if t.source_type == "BANK" and _Decimal(str(t.amount or 0)) < 0]),
-        ("Note 4 – GL Debits not in Bank", [t for t in open_lines if t.source_type in ("GL", "CASHBOOK") and _Decimal(str(t.amount or 0)) > 0]),
+        ("Note 1 – Bank Credits not in GL", [t for t in open_lines if t.source_type == "BANK" and _bank_recon_signed_amount(t) > 0]),
+        ("Note 2 – GL Credits not in Bank", [t for t in open_lines if t.source_type in ("GL", "CASHBOOK") and _bank_recon_signed_amount(t) < 0]),
+        ("Note 3 – Bank Debits not in GL", [t for t in open_lines if t.source_type == "BANK" and _bank_recon_signed_amount(t) < 0]),
+        ("Note 4 – GL Debits not in Bank", [t for t in open_lines if t.source_type in ("GL", "CASHBOOK") and _bank_recon_signed_amount(t) > 0]),
     ]
     # Remove legacy supplementary tabs so the delivered workbook has exactly the agreed eight tabs.
     keep = {"Reconciliation Statement", "Matched Transactions", "Outstanding Aging", "Matching Audit Trail"}
@@ -6835,7 +6913,7 @@ def bank_recon_export(period_id):
     # The main statement links directly to each supporting note schedule.
     ws.append([]); ws.append(["OUTSTANDING ITEMS BY CATEGORY", "Amount", "Supporting schedule"])
     for title, rows in note_specs:
-        total = sum((_Decimal(str(t.amount or 0)) for t in rows), _Decimal("0.00"))
+        total = sum((_bank_recon_signed_amount(t) for t in rows), _Decimal("0.00"))
         ws.append([title, float(total), "Open supporting note"])
         link_cell = ws.cell(ws.max_row, 3)
         link_cell.hyperlink = f"#'{title}'!A1"
@@ -6848,7 +6926,7 @@ def bank_recon_export(period_id):
             source_period = BankReconPeriod.query.get(t.period_id)
             age = max(0, (datetime.utcnow().date() - t.transaction_date).days)
             bucket = "0–31 days" if age <= 31 else "31–60 days" if age <= 60 else "61–90 days" if age <= 90 else "91–180 days" if age <= 180 else "181–365 days" if age <= 365 else "Over 365 days"
-            sh.append([t.id, source_period.period if source_period else "", t.source_type, t.transaction_date, t.reference, t.cheque_number, t.description, t.counterparty, float(t.debit or 0), float(t.credit or 0), float(t.amount or 0), age, bucket, t.match_status])
+            sh.append([t.id, source_period.period if source_period else "", t.source_type, t.transaction_date, t.reference, t.cheque_number, t.description, t.counterparty, float(t.debit or 0), float(t.credit or 0), float(_bank_recon_signed_amount(t)), age, bucket, t.match_status])
         sh.freeze_panes = "A2"; sh.auto_filter.ref = sh.dimensions
         for col, width in {"A":18,"B":16,"C":12,"D":16,"E":22,"F":18,"G":48,"H":26,"I":16,"J":16,"K":18,"L":14,"M":18,"N":18}.items(): sh.column_dimensions[col].width = width
     # Rename and retain the existing movement schedule and audit trail as the final two required tabs.
