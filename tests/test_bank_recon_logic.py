@@ -16,13 +16,16 @@ def test_header_normalization_ignores_spaces_and_punctuation():
 
 
 def test_match_requires_opposite_bank_gl_direction():
-    bank = SimpleNamespace(amount=500000, currency="TZS", transaction_date=date(2026, 11, 3),
-                           normalized_reference="BANKREF", description="premium collection")
-    gl = SimpleNamespace(amount=-500000, currency="TZS", transaction_date=date(2026, 11, 4),
-                         normalized_reference="ERPREF", description="insurance premium receipts")
+    bank = SimpleNamespace(source_type="BANK", amount=-500000, debit=0, credit=0, currency="TZS",
+                           transaction_date=date(2026, 11, 3), normalized_reference="BANKREF",
+                           description="consolidated debit")
+    gl = SimpleNamespace(source_type="GL", amount=-500000, debit=0, credit=0, currency="TZS",
+                         transaction_date=date(2026, 11, 4), normalized_reference="ERPREF",
+                         description="staff loan deduction")
     result = _bank_recon_candidate_score(bank, gl, 3)
     assert result is not None
-    assert "Opposite debit/credit direction" in result[2]
+    assert "Correct correspondence" in result[2]
+    assert result[0] >= 70
 
 
 def test_match_rejects_same_direction():

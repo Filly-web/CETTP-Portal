@@ -6038,10 +6038,13 @@ def _bank_recon_candidate_score(bank_tx, book_tx, tolerance):
     # Date may differ across posting/value dates; an exact cheque/reference can bridge a wider gap.
     if delta>max(tolerance,7) and not (ref_match or cheque_match):
         return None
-    date_score=max(0,20-(delta*20/max(1,tolerance or 1))) if delta<=tolerance else 0
+    # Exact cash-impact amount, currency and accounting direction form the core
+    # evidence. A short posting/value-date lag must not make an otherwise clear
+    # transaction fail (e.g. bank 28-Nov vs GL 30-Nov).
+    date_score=max(0,30-(5*delta)) if delta<=tolerance else 0
     desc_score=5*desc
-    score=50+date_score+(15 if ref_match else 0)+(15 if cheque_match else 0)+(10 if cp_match else 0)+desc_score
-    reasons=["Equal cash-impact amount", "Correct correspondence: GL debit ↔ Bank credit; GL credit ↔ Bank debit", ("Same date" if delta==0 else f"Date difference: {delta} day(s)")]
+    score=min(100,60+date_score+(10 if ref_match else 0)+(10 if cheque_match else 0)+(5 if cp_match else 0)+desc_score)
+    reasons=["Exact cash-impact amount and currency", "Correct correspondence: GL debit ↔ Bank credit; GL credit ↔ Bank debit", ("Same date" if delta==0 else f"Date difference: {delta} day(s)")]
     if ref_match: reasons.append("Reference number agrees")
     if cheque_match: reasons.append("Cheque number agrees")
     if cp_match: reasons.append("Counterparty agrees")
@@ -6054,7 +6057,10 @@ def _bank_recon_ai_candidate_evidence(bank_tx, book_tx, tolerance):
     scored=_bank_recon_candidate_score(bank_tx,book_tx,tolerance)
     if not scored: return None
     score,delta,reasons,strong_ref=scored
-    # Penalise generic/no-reference narration and repeated candidates; never relax cash-impact equality.
+    # AI review must be able to investigate exact accounting candidates even
+    # when references/narrations differ. Keep amount, direction and currency as
+    # hard safeguards, but do not cap an otherwise valid candidate at 79% just
+    # because the source systems use different descriptions.
     desc=_bank_recon_desc_similarity(bank_tx.description,book_tx.description)
     cp_a=(bank_tx.counterparty or "").strip().lower(); cp_b=(book_tx.counterparty or "").strip().lower()
     cp=bool(cp_a and cp_b and _bank_recon_desc_similarity(cp_a,cp_b)>=.80)
@@ -6062,11 +6068,14 @@ def _bank_recon_ai_candidate_evidence(bank_tx, book_tx, tolerance):
     if strong_ref: evidence.append("Reference or cheque agrees")
     if delta==0: evidence.append("Same transaction date")
     elif delta<=tolerance: evidence.append(f"Date within {delta} day(s)")
+    elif delta<=7: evidence.append(f"Posting/value date differs by {delta} day(s)")
     if desc>=.55: evidence.append(f"Narration similarity {desc:.0%}")
+    else: evidence.append("Narrations differ; exact accounting amount/direction retained as primary evidence")
     if cp: evidence.append("Counterparty agrees")
-    score=min(100.0,score)
-    if not strong_ref and desc<.25 and not cp: score=min(score,79.0)
-    return round(score,1),"; ".join(evidence) or "Equal cash impact and currency; limited identifying evidence"
+    # A near-date exact amount/currency/direction candidate remains eligible for
+    # AI review even when narration and reference fields are not alike.
+    score=max(float(score),75.0-(2.0*delta))
+    return round(min(100.0,score),1),"; ".join(evidence) or "Exact cash impact and currency"
 
 
 @app.route("/bank-reconciliation/period/<int:period_id>/ai-analyse", methods=["POST"])
@@ -6099,10 +6108,11 @@ def bank_recon_ai_analyse(period_id):
         best=candidates[0]
         runner=candidates[1][0] if len(candidates)>1 else 0
         ambiguous=(len(candidates)>1 and best[0]-runner<8)
-        if ambiguous or best[0]<80: complex_count+=1
-        # A suggestion is created only for a unique leading candidate. Competing candidates stay for human/optional external review.
-        if ambiguous or best[0]<80: continue
-        classification="High Confidence – Review" if best[0]>=95 else "Medium Confidence – Review"
+        if ambiguous or best[0]<65: complex_count+=1
+        # AI suggestions include near-date exact accounting candidates even when
+        # narration/reference text differs. Ambiguous candidates remain for review.
+        if ambiguous or best[0]<65: continue
+        classification="High Confidence – Review" if best[0]>=90 else "Medium Confidence – Review"
         # Avoid duplicate active proposals for the same transaction pair.
         exists=BankReconAISuggestion.query.filter_by(period_id=period.id,bank_transaction_id=b.id,book_transaction_id=best[1].id,status="Pending Review").first()
         if exists: continue
@@ -6120,7 +6130,7 @@ def bank_recon_ai_analyse(period_id):
 
 @app.route("/bank-reconciliation/period/<int:period_id>/ai-complex-review", methods=["POST"])
 def bank_recon_ai_complex_review(period_id):
-    """Optional external-AI interpretation for ambiguous, amount-compatible candidates only."""
+    """Optional external-AI interpretation for ambiguous and lower-confidence amount-compatible candidates."""
     _bank_recon_access()
     period=BankReconPeriod.query.get_or_404(period_id)
     if period.status in ("Approved","Locked"): abort(403)
@@ -6133,13 +6143,17 @@ def bank_recon_ai_complex_review(period_id):
     banks=BankReconTransaction.query.filter(BankReconTransaction.period_id.in_(period_ids),BankReconTransaction.source_type=="BANK",BankReconTransaction.match_status=="Unmatched").all()
     books=BankReconTransaction.query.filter(BankReconTransaction.period_id.in_(period_ids),BankReconTransaction.source_type.in_(["GL","CASHBOOK"]),BankReconTransaction.match_status=="Unmatched").all()
     def safe_desc(value):
-        # Send only generic transaction-type keywords, never the raw narration or names.
-        text_value=(value or "").lower()
-        terms=("bank charge","service fee","commission","eft","transfer","deposit","withdrawal",
-               "mobile money","mpesa","tigopesa","airtel money","salary","tax","vat","interest",
-               "cheque","refund","payment","receipt","collection","standing order","direct debit",
-               "direct credit","reversal","settlement","claim","premium","invoice","cash withdrawal")
-        return ", ".join(term for term in terms if term in text_value)[:100]
+        # Preserve useful semantic words for AI while stripping numeric references,
+        # account-like IDs, punctuation and common corporate filler terms.
+        raw=(value or "").lower()
+        words=re.findall(r"[a-z]{3,}",raw)
+        stop={"the","and","for","from","with","limited","ltd","company","co","pobox",
+              "britam","insurance","tanzania","dar","salaam","bank","account","payment","pay"}
+        cleaned=[]
+        for word in words:
+            if word not in stop and word not in cleaned:
+                cleaned.append(word)
+        return " ".join(cleaned[:18])[:180]
     payload=[]; bank_lookup={}; book_lookup={}; allowed_pairs=set(); bank_tokens={}; book_tokens={}
     tolerance=max(0,min(10,int(period.date_tolerance or 3)))
     for b in banks:
@@ -6150,7 +6164,10 @@ def bank_recon_ai_complex_review(period_id):
             ev=_bank_recon_ai_candidate_evidence(b,g,tolerance)
             if ev: pool.append((ev[0],g,ev[1]))
         pool.sort(key=lambda x:x[0],reverse=True)
-        if len(pool)<2 or (pool[0][0]-pool[1][0])>=8: continue
+        ambiguous=(len(pool)>1 and (pool[0][0]-pool[1][0])<8)
+        # Include a unique candidate below the automatic-match confidence band;
+        # this is where semantic AI review can add value.
+        if not pool or (not ambiguous and pool[0][0]>=80): continue
         btoken=bank_tokens.setdefault(b.id,f"B{len(bank_tokens)+1:03d}")
         bdata={"id":btoken,"date":str(b.transaction_date),"amount":str(abs(_bank_recon_signed_amount(b))),"currency":b.currency or "TZS","description_tags":safe_desc(b.description)}
         candidates=[]
@@ -6161,11 +6178,11 @@ def bank_recon_ai_complex_review(period_id):
         payload.append({"bank":bdata,"candidates":candidates}); bank_lookup[btoken]=b
         if len(payload)>=25: break
     if not payload:
-        flash("No ambiguous amount-compatible cases were found for external AI review. Routine matches remain within CETTP.","info")
+        flash("No lower-confidence or ambiguous candidates were found for external AI review. Routine matches remain within CETTP.","info")
         return redirect(url_for("bank_recon_period",account_id=period.account_id,month=period.period)+"#recon-ai-assistant")
     prompt=("You are assisting a bank reconciliation reviewer. Select only a clearly defensible one-to-one bank-to-GL candidate from the supplied candidates. "
         "Do not invent IDs, split transactions, infer missing amounts, or propose a match when evidence is insufficient. "
-        "Amounts and currencies are already equal by strict system validation. Compare dates and anonymised descriptions. "
+        "Amounts, cash direction and currencies have already been validated by CETTP. Compare date proximity and anonymised narration keywords; different wording can describe the same underlying transaction. "
         "Return JSON only: {\"pairs\":[{\"bank_id\":string,\"book_id\":string,\"reason\":string}]} . "
         "Use at most one book line per bank line and one bank line per book line. Omit uncertain cases. Data: "+json.dumps(payload,ensure_ascii=False))
     model=os.environ.get("OPENAI_RECON_MODEL","gpt-4.1-mini")
@@ -6334,15 +6351,15 @@ def bank_recon_match(period_id):
             b.match_status="Pending Review"; g.match_status="Pending Review"; used.add(g.id); proposed+=1
             continue
         score,delta,g,reason,ref_match=best
-        needs_review=score<60 or len(tied)!=1
-        match=BankReconMatch(period_id=period.id,method=(("Needs review: confidence score below 60%; " if score<60 else "Intelligent score: ")+reason),
-            confidence=("Needs Review" if needs_review else "High Confidence" if score>=90 else "Medium Confidence" if score>=75 else "Auto Matched 60%+"),
+        needs_review=score<70 or len(tied)!=1
+        match=BankReconMatch(period_id=period.id,method=(("Needs review: confidence score below 70%; " if score<70 else "Intelligent score: ")+reason),
+            confidence=("Needs Review" if needs_review else "High Confidence" if score>=90 else "Medium Confidence" if score>=80 else "Auto Matched 70%+"),
             amount=abs(_Decimal(str(b.amount))),created_by=session.get("actor_name"))
         db.session.add(match); db.session.flush()
         db.session.add_all([BankReconMatchItem(match_id=match.id,transaction_id=b.id),BankReconMatchItem(match_id=match.id,transaction_id=g.id)])
-        # Automatically confirm a unique best candidate at 60% or above.
+        # Automatically confirm only a unique, stronger candidate at 70% or above.
         # Ambiguous candidates are intercepted above and remain pending review.
-        if score>=60 and len(tied)==1:
+        if score>=70 and len(tied)==1:
             b.match_status="Matched"; g.match_status="Matched"
         else:
             b.match_status="Pending Review"; g.match_status="Pending Review"; proposed+=1

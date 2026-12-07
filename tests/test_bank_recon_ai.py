@@ -43,9 +43,15 @@ def test_ai_rejects_amount_or_currency_mismatch():
     assert _bank_recon_ai_candidate_evidence(bank, wrong_currency, 3) is None
 
 
-def test_weak_identifiers_are_not_high_confidence():
-    bank = transaction("BANK", credit=1000, reference=None, description="Premium collection", counterparty=None)
-    gl = transaction("GL", debit=1000, reference=None, description="Unrelated entry", counterparty=None)
+def test_exact_amount_and_near_date_remain_strong_despite_different_narrations():
+    bank = transaction("BANK", debit=38626125, reference=None,
+                       description="PAY BT CONSOLIDATED DEBIT RITLTZ01", counterparty=None,
+                       transaction_date=date(2026, 11, 28))
+    gl = transaction("GL", credit=38626125, reference=None,
+                     description="JV STAFF LOAN DEDUCTION FOR NOV 2026", counterparty=None,
+                     transaction_date=date(2026, 11, 30))
     score = _bank_recon_ai_candidate_evidence(bank, gl, 3)
     assert score is not None
-    assert score[0] < 80
+    assert score[0] >= 70
+    assert "Date within 2 day(s)" in score[1]
+    assert "Narrations differ" in score[1]
