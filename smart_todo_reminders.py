@@ -2,6 +2,7 @@
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 from html import escape
+from sqlalchemy import text
 
 from app import (
     app, db, CETTPUser, SmartTodoTask, SmartTodoDayName, PortalEmailLog,
@@ -160,26 +161,120 @@ def _management_digest(user, now_local, period_label):
 
 
 def send_management_digests(now_local):
-    """Send one global digest per scheduled slot, regardless of active user count."""
+    """Send one digest per slot, protected against overlapping scheduler requests.
+
+    PostgreSQL advisory transaction locks serialize all workers for the same
+    digest key. A committed processing reservation is written before SMTP is
+    called, so a second worker cannot send the same slot while the first is
+    working. Failed sends can be retried by a later scheduler invocation.
+    """
     slot = "morning" if now_local.hour == 8 else "evening"
     event_key = f"management_digest_{now_local.date().isoformat()}_{'0800' if slot == 'morning' else '1700'}"
-    # Global event key + reference_id=0 prevents one digest per user.
-    if _already_sent(event_key, 0):
-        return 0
-    user = CETTPUser.query.filter(
-        CETTPUser.active.is_(True), CETTPUser.role.in_(["tax", "admin"])
-    ).order_by(CETTPUser.id.asc()).first()
-    if not user:
-        return 0
-    period = "Morning overview" if slot == "morning" else "Evening progress overview"
-    body, html_body = _management_digest(user, now_local, period)
-    ok, _ = _central_send_email(
-        "smart_to_do_list", event_key,
-        f"CETTP Daily Management Digest – {slot.title()} Overview",
-        body, recipients=["faugusti@britam.co.tz"], reference_id=0,
-        html_body=html_body,
-    )
-    return 1 if ok else 0
+    subject = f"CETTP Daily Management Digest – {slot.title()} Overview"
+    recipient = "faugusti@britam.co.tz"
+    if db.engine.dialect.name != "postgresql":
+        # Production is PostgreSQL. Keep a safe compatibility path for local
+        # SQLite development, where PostgreSQL advisory locks are unavailable.
+        if _already_sent(event_key, 0):
+            return 0
+        user = CETTPUser.query.filter(
+            CETTPUser.active.is_(True), CETTPUser.role.in_(["tax", "admin"])
+        ).order_by(CETTPUser.id.asc()).first()
+        if not user:
+            return 0
+        body, html_body = _management_digest(
+            user, now_local,
+            "Morning overview" if slot == "morning" else "Evening progress overview",
+        )
+        ok, _ = _central_send_email(
+            "smart_to_do_list", event_key, subject, body,
+            recipients=[recipient], reference_id=0, html_body=html_body,
+        )
+        return 1 if ok else 0
+
+    # Hold this transaction-level lock on a dedicated connection throughout
+    # the SMTP operation. It is independent of _central_send_email's commits.
+    lock_key = f"cettp:{event_key}:0"
+    with db.engine.begin() as lock_conn:
+        lock_conn.execute(
+            text("SELECT pg_advisory_xact_lock(918273, hashtext(:lock_key))"),
+            {"lock_key": lock_key},
+        )
+        existing = lock_conn.execute(text("""
+            SELECT id, status, created_at
+              FROM portal_email_logs
+             WHERE module = 'smart_to_do_list'
+               AND event_key = :event_key
+               AND reference_id = 0
+             ORDER BY id DESC
+        """), {"event_key": event_key}).mappings().all()
+
+        if any(row["status"] == "sent" for row in existing):
+            return 0
+
+        # Recover an abandoned reservation only after 30 minutes. This avoids
+        # permanent suppression if a worker dies before attempting delivery.
+        now_utc = datetime.utcnow()
+        active_reservation = any(
+            row["status"] == "processing"
+            and row["created_at"] is not None
+            and row["created_at"] >= now_utc - timedelta(minutes=30)
+            for row in existing
+        )
+        if active_reservation:
+            return 0
+
+        # Retire stale reservations and reserve the slot before sending.
+        lock_conn.execute(text("""
+            UPDATE portal_email_logs
+               SET status = 'failed',
+                   error_message = 'Abandoned digest reservation; eligible for retry.'
+             WHERE module = 'smart_to_do_list'
+               AND event_key = :event_key
+               AND reference_id = 0
+               AND status = 'processing'
+        """), {"event_key": event_key})
+        reservation_id = lock_conn.execute(text("""
+            INSERT INTO portal_email_logs
+                (module, event_key, reference_id, recipient, subject,
+                 status, attempts, created_at)
+            VALUES
+                ('smart_to_do_list', :event_key, 0, :recipient, :subject,
+                 'processing', 0, :created_at)
+            RETURNING id
+        """), {
+            "event_key": event_key, "recipient": recipient,
+            "subject": subject, "created_at": now_utc,
+        }).scalar_one()
+
+        user = CETTPUser.query.filter(
+            CETTPUser.active.is_(True), CETTPUser.role.in_(["tax", "admin"])
+        ).order_by(CETTPUser.id.asc()).first()
+        if not user:
+            lock_conn.execute(text("""
+                UPDATE portal_email_logs
+                   SET status = 'failed', error_message = 'No active Tax Compliance or Administrator user.'
+                 WHERE id = :id
+            """), {"id": reservation_id})
+            return 0
+
+        period = "Morning overview" if slot == "morning" else "Evening progress overview"
+        body, html_body = _management_digest(user, now_local, period)
+        ok, error = _central_send_email(
+            "smart_to_do_list", event_key, subject, body,
+            recipients=[recipient], reference_id=0, html_body=html_body,
+        )
+        lock_conn.execute(text("""
+            UPDATE portal_email_logs
+               SET status = :status, attempts = 1,
+                   sent_at = :sent_at, error_message = :error
+             WHERE id = :id
+        """), {
+            "status": "sent" if ok else "failed",
+            "sent_at": datetime.utcnow() if ok else None,
+            "error": (error or None), "id": reservation_id,
+        })
+        return 1 if ok else 0
 
 
 def run_smart_todo_reminders(now_utc=None):
