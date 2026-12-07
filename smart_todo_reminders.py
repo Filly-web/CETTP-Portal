@@ -160,22 +160,26 @@ def _management_digest(user, now_local, period_label):
 
 
 def send_management_digests(now_local):
-    """Send a once-per-user morning/evening management digest, idempotently."""
+    """Send one global digest per scheduled slot, regardless of active user count."""
     slot = "morning" if now_local.hour == 8 else "evening"
-    users = CETTPUser.query.filter(
+    event_key = f"management_digest_{now_local.date().isoformat()}_{'0800' if slot == 'morning' else '1700'}"
+    # Global event key + reference_id=0 prevents one digest per user.
+    if _already_sent(event_key, 0):
+        return 0
+    user = CETTPUser.query.filter(
         CETTPUser.active.is_(True), CETTPUser.role.in_(["tax", "admin"])
-    ).all()
-    sent = 0
-    for user in users:
-        event_key = f"management_digest_{slot}_{now_local.date().isoformat()}_{user.id}"
-        if _already_sent(event_key, user.id):
-            continue
-        period = "Morning overview" if slot == "morning" else "Evening progress overview"
-        body, html_body = _management_digest(user, now_local, period)
-        ok, _ = send_user(user, f"CETTP Daily Management Digest – {slot.title()} Overview", body, event_key, html_body)
-        if ok:
-            sent += 1
-    return sent
+    ).order_by(CETTPUser.id.asc()).first()
+    if not user:
+        return 0
+    period = "Morning overview" if slot == "morning" else "Evening progress overview"
+    body, html_body = _management_digest(user, now_local, period)
+    ok, _ = _central_send_email(
+        "smart_to_do_list", event_key,
+        f"CETTP Daily Management Digest – {slot.title()} Overview",
+        body, recipients=["faugusti@britam.co.tz"], reference_id=0,
+        html_body=html_body,
+    )
+    return 1 if ok else 0
 
 
 def run_smart_todo_reminders(now_utc=None):

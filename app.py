@@ -6139,6 +6139,78 @@ def bank_recon_match(period_id):
     flash(f"Matching completed: {made} one-to-one candidates and {proposed} items/groups requiring review. Open items from prior periods were included; confirmed matches are removed from outstanding schedules.","success")
     return redirect(url_for("bank_recon_period",account_id=period.account_id,month=period.period))
 
+@app.route("/bank-reconciliation/period/<int:period_id>/match-review/bulk-confirm", methods=["POST"])
+def bank_recon_match_review_bulk_confirm(period_id):
+    """Confirm several reviewed proposals together after validating every selected proposal."""
+    _bank_recon_access()
+    period=BankReconPeriod.query.get_or_404(period_id)
+    if period.status in ("Approved", "Locked"):
+        abort(403)
+    action=request.form.get("bulk_action", "Confirm")
+    if action not in ("Confirm", "Reject"):
+        abort(400)
+    raw_ids=request.form.getlist("match_ids")
+    match_ids=[]
+    for value in raw_ids:
+        try:
+            match_ids.append(int(value))
+        except (TypeError, ValueError):
+            continue
+    match_ids=list(dict.fromkeys(match_ids))
+    if not match_ids:
+        flash("Select at least one pending proposal to confirm.", "warning")
+        return redirect(url_for("bank_recon_period", account_id=period.account_id, month=period.period))
+
+    proposals=BankReconMatch.query.filter(
+        BankReconMatch.period_id==period.id,
+        BankReconMatch.id.in_(match_ids)
+    ).all()
+    if len(proposals) != len(match_ids):
+        flash("One or more selected proposals could not be found in this reconciliation period. Nothing was confirmed.", "danger")
+        return redirect(url_for("bank_recon_period", account_id=period.account_id, month=period.period))
+
+    # Validate the entire selection before changing any records, so bulk confirmation is all-or-nothing.
+    seen_transaction_ids=set()
+    proposal_items={}
+    for proposal in proposals:
+        items=BankReconMatchItem.query.filter_by(match_id=proposal.id).all()
+        txs=[BankReconTransaction.query.get(item.transaction_id) for item in items]
+        if not txs or any(tx is None for tx in txs):
+            flash(f"Proposal #{proposal.id} has missing transaction lines. Nothing was confirmed.", "danger")
+            return redirect(url_for("bank_recon_period", account_id=period.account_id, month=period.period))
+        if any(tx.period_id != period.id or tx.match_status != "Pending Review" for tx in txs):
+            flash(f"Proposal #{proposal.id} is no longer pending review. Refresh the page; no bulk action was applied.", "warning")
+            return redirect(url_for("bank_recon_period", account_id=period.account_id, month=period.period))
+        current_ids={tx.id for tx in txs}
+        if seen_transaction_ids.intersection(current_ids):
+            flash("The selected proposals overlap by transaction. Confirm them separately after reviewing the overlap; nothing was confirmed.", "danger")
+            return redirect(url_for("bank_recon_period", account_id=period.account_id, month=period.period))
+        seen_transaction_ids.update(current_ids)
+        proposal_items[proposal.id]=(items,txs)
+
+    reviewer_note=request.form.get("reviewer_note", "").strip()[:1000]
+    for proposal in proposals:
+        items,txs=proposal_items[proposal.id]
+        if action == "Confirm":
+            for tx in txs:
+                tx.match_status="Matched"
+            proposal.confidence="User Confirmed"
+            _bank_recon_audit(period.id,"Bulk match confirmed",
+                f"Match {proposal.id}; {len(items)} transaction lines; proposal reason={proposal.method}; reviewer note={reviewer_note or 'Bulk confirmation'}")
+        else:
+            for tx in txs:
+                tx.match_status="Unmatched"
+            for item in items:
+                db.session.delete(item)
+            db.session.delete(proposal)
+            _bank_recon_audit(period.id,"Bulk match rejected",
+                f"Match {proposal.id}; {len(items)} transaction lines returned to unmatched; reviewer note={reviewer_note or 'Bulk rejection'}")
+    db.session.commit()
+    verb="confirmed" if action == "Confirm" else "rejected"
+    flash(f"Successfully {verb} {len(proposals)} proposal(s), covering {len(seen_transaction_ids)} transaction line(s).", "success")
+    return redirect(url_for("bank_recon_period", account_id=period.account_id, month=period.period))
+
+
 @app.route("/bank-reconciliation/match/<int:match_id>/review", methods=["POST"])
 def bank_recon_match_review(match_id):
     _bank_recon_access()
@@ -6742,6 +6814,45 @@ def bank_recon_export(period_id):
     vat.freeze_panes="A3"; vat.auto_filter.ref=f"A2:I{max(2,row-1)}"
     for col,width in {'A':14,'B':22,'C':48,'D':22,'E':14,'F':18,'G':24,'H':18,'I':34,'J':24,'K':72}.items(): vat.column_dimensions[col].width=width
     for r in range(3,row): vat.cell(r,5).number_format='0.00%'
+
+    # Build the required final workbook structure (exactly eight worksheets).
+    # Bank signed convention: credit positive/debit negative. GL convention: debit positive/credit negative.
+    note_specs = [
+        ("Note 1 – Bank Credits not in GL", [t for t in open_lines if t.source_type == "BANK" and _Decimal(str(t.amount or 0)) > 0]),
+        ("Note 2 – GL Credits not in Bank", [t for t in open_lines if t.source_type in ("GL", "CASHBOOK") and _Decimal(str(t.amount or 0)) < 0]),
+        ("Note 3 – Bank Debits not in GL", [t for t in open_lines if t.source_type == "BANK" and _Decimal(str(t.amount or 0)) < 0]),
+        ("Note 4 – GL Debits not in Bank", [t for t in open_lines if t.source_type in ("GL", "CASHBOOK") and _Decimal(str(t.amount or 0)) > 0]),
+    ]
+    # Remove legacy supplementary tabs so the delivered workbook has exactly the agreed eight tabs.
+    keep = {"Reconciliation Statement", "Matched Transactions", "Outstanding Aging", "Matching Audit Trail"}
+    for sh in list(wb.worksheets):
+        if sh.title not in keep:
+            wb.remove(sh)
+    outstanding_ws = wb["Outstanding Aging"]
+    outstanding_ws.title = "Outstanding Items Movement"
+    audit_ws = wb["Matching Audit Trail"]
+    audit_ws.title = "Reconciliation Audit Trail"
+    # The main statement links directly to each supporting note schedule.
+    ws.append([]); ws.append(["OUTSTANDING ITEMS BY CATEGORY", "Amount", "Supporting schedule"])
+    for title, rows in note_specs:
+        total = sum((_Decimal(str(t.amount or 0)) for t in rows), _Decimal("0.00"))
+        ws.append([title, float(total), "Open supporting note"])
+        link_cell = ws.cell(ws.max_row, 3)
+        link_cell.hyperlink = f"#'{title}'!A1"
+        link_cell.style = "Hyperlink"
+    # Add the four transaction-level supporting notes with traceable source IDs.
+    for title, rows in note_specs:
+        sh = wb.create_sheet(title)
+        sh.append(["Source Transaction ID", "Original Period", "Source", "Transaction Date", "Reference", "Cheque Number", "Description / Narration", "Counterparty", "Debit", "Credit", "Signed Amount", "Age (Days)", "Ageing Category", "Status"])
+        for t in sorted(rows, key=lambda x: (x.transaction_date, x.id)):
+            source_period = BankReconPeriod.query.get(t.period_id)
+            age = max(0, (datetime.utcnow().date() - t.transaction_date).days)
+            bucket = "0–31 days" if age <= 31 else "31–60 days" if age <= 60 else "61–90 days" if age <= 90 else "91–180 days" if age <= 180 else "181–365 days" if age <= 365 else "Over 365 days"
+            sh.append([t.id, source_period.period if source_period else "", t.source_type, t.transaction_date, t.reference, t.cheque_number, t.description, t.counterparty, float(t.debit or 0), float(t.credit or 0), float(t.amount or 0), age, bucket, t.match_status])
+        sh.freeze_panes = "A2"; sh.auto_filter.ref = sh.dimensions
+        for col, width in {"A":18,"B":16,"C":12,"D":16,"E":22,"F":18,"G":48,"H":26,"I":16,"J":16,"K":18,"L":14,"M":18,"N":18}.items(): sh.column_dimensions[col].width = width
+    # Rename and retain the existing movement schedule and audit trail as the final two required tabs.
+    wb._sheets = [wb["Reconciliation Statement"], wb[note_specs[0][0]], wb[note_specs[1][0]], wb[note_specs[2][0]], wb[note_specs[3][0]], wb["Matched Transactions"], wb["Outstanding Items Movement"], wb["Reconciliation Audit Trail"]]
 
     data=BytesIO(); wb.save(data); data.seek(0)
     return send_file(data,mimetype="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",as_attachment=True,
