@@ -6565,29 +6565,30 @@ def bank_recon_manual_match(period_id):
         .filter(BankReconTransaction.id==book_id,BankReconPeriod.account_id==period.account_id,
             BankReconPeriod.period<=period.period,BankReconTransaction.source_type.in_(["GL","CASHBOOK"]),
             BankReconTransaction.match_status=="Unmatched").first_or_404())
-    if bank.currency!=book.currency or abs(_bank_recon_signed_amount(bank)-_bank_recon_signed_amount(book))>_Decimal("0.01"):
-        flash("Manual match rejected: amounts, currency or debit/credit direction do not agree. Resolve the difference before matching.","danger")
-    else:
-        match=BankReconMatch(period_id=period.id,method="Manual match confirmed by authorised user",confidence="User Confirmed",
-            amount=abs(_bank_recon_signed_amount(bank)),created_by=session.get("actor_name"))
-        db.session.add(match); db.session.flush()
-        db.session.add_all([BankReconMatchItem(match_id=match.id,transaction_id=bank.id),BankReconMatchItem(match_id=match.id,transaction_id=book.id)])
-        bank.match_status="Matched"; book.match_status="Matched"
-        _bank_recon_audit(period.id,"Manual match",f"Bank transaction {bank.id} matched with GL/Cashbook transaction {book.id}")
-        db.session.commit(); flash("Manual match recorded.","success")
+    bank_value=_bank_recon_signed_amount(bank); book_value=_bank_recon_signed_amount(book)
+    variance=bank_value-book_value
+    same_currency=(bank.currency or "TZS").upper()==(book.currency or "TZS").upper()
+    variance_note=(f"Bank cash impact={bank_value:,.2f} {bank.currency or 'TZS'}; GL/Cashbook cash impact={book_value:,.2f} {book.currency or 'TZS'}; signed difference={variance:,.2f}" if same_currency else f"Currency difference: Bank {bank.currency or 'TZS'}; GL/Cashbook {book.currency or 'TZS'}; amounts are not directly comparable")
+    match=BankReconMatch(period_id=period.id,method=("Manual match – user override; "+variance_note)[:255],confidence="User Override",
+        amount=abs(bank_value),created_by=session.get("actor_name"))
+    db.session.add(match); db.session.flush()
+    db.session.add_all([BankReconMatchItem(match_id=match.id,transaction_id=bank.id),BankReconMatchItem(match_id=match.id,transaction_id=book.id)])
+    bank.match_status="Matched"; book.match_status="Matched"
+    _bank_recon_audit(period.id,"Manual match override",f"Bank transaction {bank.id} linked to GL/Cashbook transaction {book.id}; {variance_note}")
+    db.session.commit(); flash("Manual match recorded. Review the variance noted on the match and reconciliation report.","warning" if (not same_currency or abs(variance)>_Decimal("0.01")) else "success")
     return redirect(url_for("bank_recon_period",account_id=period.account_id,month=period.period))
 
 @app.route("/bank-reconciliation/period/<int:period_id>/manual-group-match", methods=["POST"])
 def bank_recon_manual_group_match(period_id):
-    """Confirm a controlled one-to-one, one-to-many or many-to-one allocation."""
+    """Record a user-directed one-to-one, split, grouped or many-to-many allocation. Variances are disclosed, not blocked."""
     _bank_recon_access()
     period=BankReconPeriod.query.get_or_404(period_id)
     if period.status in ("Approved","Locked"): abort(403)
     bank_ids=list(dict.fromkeys(request.form.getlist("bank_transaction_ids", type=int)))
     book_ids=list(dict.fromkeys(request.form.getlist("book_transaction_ids", type=int)))
     explanation=request.form.get("match_explanation", "").strip()[:1000]
-    if not bank_ids or not book_ids or (len(bank_ids)>1 and len(book_ids)>1):
-        flash("Select one bank transaction and one or more GL lines, or one GL line and multiple bank transactions. Both sides are required.","danger")
+    if not bank_ids or not book_ids:
+        flash("Select at least one bank transaction and at least one GL/Cashbook transaction.","danger")
         return redirect(url_for("bank_recon_period",account_id=period.account_id,month=period.period))
     ids=bank_ids+book_ids
     txs=(BankReconTransaction.query.join(BankReconPeriod,BankReconTransaction.period_id==BankReconPeriod.id)
@@ -6605,15 +6606,16 @@ def bank_recon_manual_group_match(period_id):
         flash("Only unmatched or pending-review transactions can be allocated. Already matched or resolved lines cannot be reused.","danger")
         return redirect(url_for("bank_recon_period",account_id=period.account_id,month=period.period))
     currencies={ (t.currency or "TZS").upper() for t in txs }
-    if len(currencies)>1:
-        flash("Manual allocation rejected: all selected transactions must use the same currency.","danger")
-        return redirect(url_for("bank_recon_period",account_id=period.account_id,month=period.period))
-    bank_total=sum((_bank_recon_signed_amount(t) for t in bank_txs),_Decimal("0.00"))
-    book_total=sum((_bank_recon_signed_amount(t) for t in book_txs),_Decimal("0.00"))
-    variance=bank_total-book_total
-    if abs(variance)>_Decimal("0.01"):
-        flash(f"Manual allocation rejected: net cash movements do not agree. Bank net cash impact: {bank_total:,.2f}; GL/Cashbook net cash impact: {book_total:,.2f}; unreconciled difference: {variance:,.2f}. Expected convention: Bank positive = credit/deposit and negative = debit/withdrawal; GL/Cashbook positive = debit/increase in cash and negative = credit/decrease in cash. Re-import amount-only bank batches created under the previous reversed convention.","danger")
-        return redirect(url_for("bank_recon_period",account_id=period.account_id,month=period.period))
+    bank_totals={}; book_totals={}
+    for t in bank_txs: bank_totals[(t.currency or "TZS").upper()]=bank_totals.get((t.currency or "TZS").upper(),_Decimal("0.00"))+_bank_recon_signed_amount(t)
+    for t in book_txs: book_totals[(t.currency or "TZS").upper()]=book_totals.get((t.currency or "TZS").upper(),_Decimal("0.00"))+_bank_recon_signed_amount(t)
+    comparable=(len(currencies)==1)
+    bank_total=sum(bank_totals.values(),_Decimal("0.00")) if comparable else _Decimal("0.00")
+    book_total=sum(book_totals.values(),_Decimal("0.00")) if comparable else _Decimal("0.00")
+    variance=bank_total-book_total if comparable else None
+    # Manual allocation is a user-directed link, not an accounting assertion.
+    # Differences and currency mismatches are retained visibly for follow-up, never silently netted away.
+    variance_note=(f"Bank net={bank_total:,.2f}; GL/Cashbook net={book_total:,.2f}; difference={variance:,.2f} {next(iter(currencies))}" if comparable else f"Mixed currencies; bank totals={bank_totals}; GL/Cashbook totals={book_totals}; no cross-currency netting performed")
     # Remove any machine-generated proposals touched by the selected pending-review lines.
     pending_ids=[t.id for t in txs if t.match_status=="Pending Review"]
     if pending_ids:
@@ -6627,18 +6629,18 @@ def bank_recon_manual_group_match(period_id):
             _bank_recon_audit(period.id,"Review proposal replaced",f"Proposal {proposal.id} replaced by user allocation; reason: {proposal.method}")
             db.session.delete(proposal)
         db.session.flush()
-    match_type="one-to-one" if len(bank_txs)==1 and len(book_txs)==1 else ("one-to-many" if len(bank_txs)==1 else "many-to-one")
+    match_type=("one-to-one" if len(bank_txs)==1 and len(book_txs)==1 else "one-to-many" if len(bank_txs)==1 else "many-to-one" if len(book_txs)==1 else "many-to-many")
     match=BankReconMatch(period_id=period.id,match_type=match_type,
-        method="Manual allocation confirmed"+(": "+explanation if explanation else ""),
-        confidence="User Confirmed",amount=abs(bank_total),created_by=session.get("actor_name"))
+        method=("Manual allocation – user override; "+variance_note+("; User note: "+explanation if explanation else ""))[:255],
+        confidence="User Override",amount=sum((abs(_bank_recon_signed_amount(t)) for t in bank_txs),_Decimal("0.00")),created_by=session.get("actor_name"))
     db.session.add(match); db.session.flush()
     for tx in txs:
         db.session.add(BankReconMatchItem(match_id=match.id,transaction_id=tx.id))
         tx.match_status="Matched"
     _bank_recon_audit(period.id,"Manual grouped match",
-        f"Match {match.id} ({match_type}); bank IDs={bank_ids}; GL/Cashbook IDs={book_ids}; bank total={bank_total}; books total={book_total}; difference={variance}; explanation={explanation or 'Not provided'}")
+        f"Match {match.id} ({match_type}); bank IDs={bank_ids}; GL/Cashbook IDs={book_ids}; {variance_note}; explanation={explanation or 'Not provided'}")
     db.session.commit()
-    flash(f"Manual allocation confirmed: {len(bank_txs)} bank line(s) matched to {len(book_txs)} GL/Cashbook line(s).", "success")
+    flash(f"Manual allocation recorded: {len(bank_txs)} bank line(s) linked to {len(book_txs)} GL/Cashbook line(s). Review the recorded variance/currency note before finalising the reconciliation.", "warning" if (not comparable or abs(variance)>_Decimal("0.01")) else "success")
     return redirect(url_for("bank_recon_period",account_id=period.account_id,month=period.period))
 
 
