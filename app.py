@@ -14,7 +14,7 @@ from sqlalchemy import and_, or_, func, delete, inspect, text, Boolean
 from werkzeug.utils import secure_filename
 from werkzeug.security import generate_password_hash, check_password_hash
 from io import BytesIO
-import csv, io, smtplib, ssl, logging, hashlib, hmac, re, json
+import csv, io, smtplib, ssl, logging, hashlib, hmac, re, json, urllib.request, urllib.error
 from email.message import EmailMessage
 from decimal import Decimal, InvalidOperation
 from sqlalchemy import UniqueConstraint
@@ -5463,6 +5463,36 @@ class BankReconAuditLog(db.Model):
     actor = db.Column(db.String(160))
     created_at = db.Column(db.DateTime, nullable=False, default=datetime.utcnow)
 
+class BankReconAIAnalysis(db.Model):
+    """Audit header for internal matching runs and optional external-AI runs."""
+    __tablename__ = "bank_recon_ai_analyses"
+    id = db.Column(db.Integer, primary_key=True)
+    period_id = db.Column(db.Integer, ForeignKey("bank_recon_periods.id"), nullable=False, index=True)
+    engine = db.Column(db.String(40), nullable=False, default="CETTP Internal")
+    status = db.Column(db.String(30), nullable=False, default="Completed")
+    examined_count = db.Column(db.Integer, nullable=False, default=0)
+    suggestion_count = db.Column(db.Integer, nullable=False, default=0)
+    summary = db.Column(db.Text)
+    created_by = db.Column(db.String(160))
+    created_at = db.Column(db.DateTime, nullable=False, default=datetime.utcnow)
+
+class BankReconAISuggestion(db.Model):
+    """A proposal only; never a posted/confirmed reconciliation match."""
+    __tablename__ = "bank_recon_ai_suggestions"
+    id = db.Column(db.Integer, primary_key=True)
+    analysis_id = db.Column(db.Integer, ForeignKey("bank_recon_ai_analyses.id"), nullable=False, index=True)
+    period_id = db.Column(db.Integer, ForeignKey("bank_recon_periods.id"), nullable=False, index=True)
+    bank_transaction_id = db.Column(db.Integer, ForeignKey("bank_recon_transactions.id"), nullable=False, index=True)
+    book_transaction_id = db.Column(db.Integer, ForeignKey("bank_recon_transactions.id"), nullable=False, index=True)
+    confidence = db.Column(db.Numeric(5,2), nullable=False, default=0)
+    source = db.Column(db.String(30), nullable=False, default="Internal")
+    classification = db.Column(db.String(40), nullable=False, default="Review")
+    rationale = db.Column(db.Text)
+    status = db.Column(db.String(30), nullable=False, default="Pending Review", index=True)
+    created_at = db.Column(db.DateTime, nullable=False, default=datetime.utcnow)
+    decided_at = db.Column(db.DateTime)
+    decided_by = db.Column(db.String(160))
+
 BANK_RECON_SEED = [
     ("108505487100","108505487100","STANDARD CHARTERED BANK (MAIN)","Filbert"),
     ("007008-AIRTEL","007008","EAZY BIMA AIRTEL","Filbert"),
@@ -5951,6 +5981,9 @@ def bank_recon_period(account_id):
     manual_match_txs=all_txs+[t for t in carryforward_open if t.period_id != period.id]
     manual_match_amounts={t.id: float(_bank_recon_signed_amount(t)) for t in manual_match_txs}
     transaction_signed_amounts={t.id: float(_bank_recon_signed_amount(t)) for t in manual_match_txs}
+    ai_suggestions=BankReconAISuggestion.query.filter_by(period_id=period.id).order_by(BankReconAISuggestion.created_at.desc()).limit(100).all()
+    ai_transactions={t.id:t for t in BankReconTransaction.query.filter(BankReconTransaction.id.in_({x.bank_transaction_id for x in ai_suggestions}|{x.book_transaction_id for x in ai_suggestions})).all()} if ai_suggestions else {}
+    latest_ai_analysis=BankReconAIAnalysis.query.filter_by(period_id=period.id).order_by(BankReconAIAnalysis.created_at.desc()).first()
     return render_template("bank_recon_period.html",account=account,period=period,txs=page_txs,all_txs=all_txs,
         exceptions=page_exceptions,matches=matches,matched_groups=matched_groups,carryforward_open=carryforward_open,manual_match_txs=manual_match_txs,manual_match_amounts=manual_match_amounts,transaction_signed_amounts=transaction_signed_amounts,
         opening_outstanding=opening_items,cleared_prior=cleared_prior,
@@ -5962,7 +5995,9 @@ def bank_recon_period(account_id):
         bank_count=bank_count,book_count=book_count,matched_count=matched_count,
         unmatched_count=unmatched_count,current_view=view,categories=BANK_RECON_EXCEPTION_CATEGORIES,
         today_date=date.today(),tx_page=tx_page,tx_pages=tx_pages,tx_total=len(filtered_txs),exception_page=exception_page,
-        exception_pages=exception_pages,exception_total=len(exceptions_all),page_size=page_size)
+        exception_pages=exception_pages,exception_total=len(exceptions_all),page_size=page_size,
+        ai_suggestions=ai_suggestions,ai_transactions=ai_transactions,latest_ai_analysis=latest_ai_analysis,
+        external_ai_available=bool(os.environ.get("OPENAI_API_KEY")))
 
 def _bank_recon_desc_similarity(a, b):
     aa=re.sub(r"[^a-z0-9 ]", " ", (a or "").lower())
@@ -6002,6 +6037,202 @@ def _bank_recon_candidate_score(bank_tx, book_tx, tolerance):
     if cp_match: reasons.append("Counterparty agrees")
     if desc>=0.55: reasons.append(f"Narration similarity {desc:.0%}")
     return round(score,1),delta,"; ".join(reasons),ref_match or cheque_match
+
+
+def _bank_recon_ai_candidate_evidence(bank_tx, book_tx, tolerance):
+    """Return internal evidence score. Accounting direction/amount/currency are hard gates."""
+    scored=_bank_recon_candidate_score(bank_tx,book_tx,tolerance)
+    if not scored: return None
+    score,delta,reasons,strong_ref=scored
+    # Penalise generic/no-reference narration and repeated candidates; never relax cash-impact equality.
+    desc=_bank_recon_desc_similarity(bank_tx.description,book_tx.description)
+    cp_a=(bank_tx.counterparty or "").strip().lower(); cp_b=(book_tx.counterparty or "").strip().lower()
+    cp=bool(cp_a and cp_b and _bank_recon_desc_similarity(cp_a,cp_b)>=.80)
+    evidence=[]
+    if strong_ref: evidence.append("Reference or cheque agrees")
+    if delta==0: evidence.append("Same transaction date")
+    elif delta<=tolerance: evidence.append(f"Date within {delta} day(s)")
+    if desc>=.55: evidence.append(f"Narration similarity {desc:.0%}")
+    if cp: evidence.append("Counterparty agrees")
+    score=min(100.0,score)
+    if not strong_ref and desc<.25 and not cp: score=min(score,79.0)
+    return round(score,1),"; ".join(evidence) or "Equal cash impact and currency; limited identifying evidence"
+
+
+@app.route("/bank-reconciliation/period/<int:period_id>/ai-analyse", methods=["POST"])
+def bank_recon_ai_analyse(period_id):
+    _bank_recon_access()
+    period=BankReconPeriod.query.get_or_404(period_id)
+    if period.status in ("Approved","Locked"):
+        flash("This period is approved/locked. Reopen it before running analysis.","warning")
+        return redirect(url_for("bank_recon_period",account_id=period.account_id,month=period.period))
+    tolerance=max(0,min(10,int(period.date_tolerance or 3)))
+    bank=BankReconTransaction.query.filter(BankReconTransaction.source_type=="BANK",BankReconTransaction.match_status=="Unmatched").filter(
+        BankReconTransaction.period_id.in_([period.id]+[x.id for x in BankReconPeriod.query.filter(BankReconPeriod.account_id==period.account_id,BankReconPeriod.period<period.period).all()])).all()
+    books=BankReconTransaction.query.filter(BankReconTransaction.source_type.in_(["GL","CASHBOOK"]),BankReconTransaction.match_status=="Unmatched").filter(
+        BankReconTransaction.period_id.in_([period.id]+[x.id for x in BankReconPeriod.query.filter(BankReconPeriod.account_id==period.account_id,BankReconPeriod.period<period.period).all()])).all()
+    run=BankReconAIAnalysis(period_id=period.id,engine="CETTP Internal",status="Completed",created_by=session.get("actor_name","Unknown"))
+    db.session.add(run); db.session.flush()
+    # Only create fresh suggestions for this period/run. Prior decisions remain preserved.
+    made=0; examined=0; complex_count=0
+    used_bank=set(); used_book=set()
+    for b in bank:
+        candidates=[]
+        for g in books:
+            if g.id in used_book or (b.id==g.id): continue
+            evidence=_bank_recon_ai_candidate_evidence(b,g,tolerance)
+            if evidence:
+                candidates.append((evidence[0],g,evidence[1]))
+        examined+=1
+        candidates.sort(key=lambda x:x[0],reverse=True)
+        if not candidates: continue
+        best=candidates[0]
+        runner=candidates[1][0] if len(candidates)>1 else 0
+        ambiguous=(len(candidates)>1 and best[0]-runner<8)
+        if ambiguous or best[0]<80: complex_count+=1
+        # A suggestion is created only for a unique leading candidate. Competing candidates stay for human/optional external review.
+        if ambiguous or best[0]<80: continue
+        classification="High Confidence – Review" if best[0]>=95 else "Medium Confidence – Review"
+        # Avoid duplicate active proposals for the same transaction pair.
+        exists=BankReconAISuggestion.query.filter_by(period_id=period.id,bank_transaction_id=b.id,book_transaction_id=best[1].id,status="Pending Review").first()
+        if exists: continue
+        db.session.add(BankReconAISuggestion(analysis_id=run.id,period_id=period.id,bank_transaction_id=b.id,
+            book_transaction_id=best[1].id,confidence=best[0],source="Internal",classification=classification,
+            rationale=best[2]+("; competing candidates require manual review" if ambiguous else "")))
+        used_bank.add(b.id); used_book.add(best[1].id); made+=1
+    run.examined_count=examined; run.suggestion_count=made
+    run.summary=f"Examined {examined} unmatched bank lines; generated {made} internal suggestions; {complex_count} items require closer review. No matches were confirmed."
+    _bank_recon_audit(period.id,"Internal AI analysis completed",run.summary)
+    db.session.commit()
+    flash(run.summary,"success")
+    return redirect(url_for("bank_recon_period",account_id=period.account_id,month=period.period)+"#recon-ai-assistant")
+
+
+@app.route("/bank-reconciliation/period/<int:period_id>/ai-complex-review", methods=["POST"])
+def bank_recon_ai_complex_review(period_id):
+    """Optional external-AI interpretation for ambiguous, amount-compatible candidates only."""
+    _bank_recon_access()
+    period=BankReconPeriod.query.get_or_404(period_id)
+    if period.status in ("Approved","Locked"): abort(403)
+    api_key=os.environ.get("OPENAI_API_KEY")
+    if not api_key:
+        flash("External AI is not configured. Set OPENAI_API_KEY in Render to enable complex-case review.","warning")
+        return redirect(url_for("bank_recon_period",account_id=period.account_id,month=period.period)+"#recon-ai-assistant")
+    prior_ids=[x.id for x in BankReconPeriod.query.filter(BankReconPeriod.account_id==period.account_id,BankReconPeriod.period<period.period).all()]
+    period_ids=prior_ids+[period.id]
+    banks=BankReconTransaction.query.filter(BankReconTransaction.period_id.in_(period_ids),BankReconTransaction.source_type=="BANK",BankReconTransaction.match_status=="Unmatched").all()
+    books=BankReconTransaction.query.filter(BankReconTransaction.period_id.in_(period_ids),BankReconTransaction.source_type.in_(["GL","CASHBOOK"]),BankReconTransaction.match_status=="Unmatched").all()
+    def safe_desc(value):
+        # Send only generic transaction-type keywords, never the raw narration or names.
+        text_value=(value or "").lower()
+        terms=("bank charge","service fee","commission","eft","transfer","deposit","withdrawal",
+               "mobile money","mpesa","tigopesa","airtel money","salary","tax","vat","interest",
+               "cheque","refund","payment","receipt","collection","standing order","direct debit",
+               "direct credit","reversal","settlement","claim","premium","invoice","cash withdrawal")
+        return ", ".join(term for term in terms if term in text_value)[:100]
+    payload=[]; bank_lookup={}; book_lookup={}; allowed_pairs=set(); bank_tokens={}; book_tokens={}
+    tolerance=max(0,min(10,int(period.date_tolerance or 3)))
+    for b in banks:
+        pool=[]
+        for g in books:
+            if b.currency and g.currency and b.currency.upper()!=g.currency.upper(): continue
+            if abs(_bank_recon_signed_amount(b)-_bank_recon_signed_amount(g))>_Decimal("0.01"): continue
+            ev=_bank_recon_ai_candidate_evidence(b,g,tolerance)
+            if ev: pool.append((ev[0],g,ev[1]))
+        pool.sort(key=lambda x:x[0],reverse=True)
+        if len(pool)<2 or (pool[0][0]-pool[1][0])>=8: continue
+        btoken=bank_tokens.setdefault(b.id,f"B{len(bank_tokens)+1:03d}")
+        bdata={"id":btoken,"date":str(b.transaction_date),"amount":str(abs(_bank_recon_signed_amount(b))),"currency":b.currency or "TZS","description_tags":safe_desc(b.description)}
+        candidates=[]
+        for score,g,evidence in pool[:5]:
+            gtoken=book_tokens.setdefault(g.id,f"G{len(book_tokens)+1:03d}")
+            gdata={"id":gtoken,"date":str(g.transaction_date),"amount":str(abs(_bank_recon_signed_amount(g))),"currency":g.currency or "TZS","description_tags":safe_desc(g.description)}
+            candidates.append(gdata); book_lookup[gtoken]=g; allowed_pairs.add((btoken,gtoken))
+        payload.append({"bank":bdata,"candidates":candidates}); bank_lookup[btoken]=b
+        if len(payload)>=25: break
+    if not payload:
+        flash("No ambiguous amount-compatible cases were found for external AI review. Routine matches remain within CETTP.","info")
+        return redirect(url_for("bank_recon_period",account_id=period.account_id,month=period.period)+"#recon-ai-assistant")
+    prompt=("You are assisting a bank reconciliation reviewer. Select only a clearly defensible one-to-one bank-to-GL candidate from the supplied candidates. "
+        "Do not invent IDs, split transactions, infer missing amounts, or propose a match when evidence is insufficient. "
+        "Amounts and currencies are already equal by strict system validation. Compare dates and anonymised descriptions. "
+        "Return JSON only: {\"pairs\":[{\"bank_id\":string,\"book_id\":string,\"reason\":string}]} . "
+        "Use at most one book line per bank line and one bank line per book line. Omit uncertain cases. Data: "+json.dumps(payload,ensure_ascii=False))
+    model=os.environ.get("OPENAI_RECON_MODEL","gpt-4.1-mini")
+    body=json.dumps({"model":model,"input":prompt,"text":{"format":{"type":"json_object"}}}).encode("utf-8")
+    req=urllib.request.Request("https://api.openai.com/v1/responses",data=body,headers={"Authorization":"Bearer "+api_key,"Content-Type":"application/json"},method="POST")
+    try:
+        with urllib.request.urlopen(req,timeout=35) as response: result=json.loads(response.read().decode("utf-8"))
+        output=result.get("output_text")
+        if not output:
+            chunks=[]
+            for item in result.get("output",[]):
+                for content in item.get("content",[]):
+                    if content.get("type") in ("output_text","text"): chunks.append(content.get("text",""))
+            output="\n".join(chunks)
+        parsed=json.loads(output or "{}")
+        pairs=parsed.get("pairs",[])
+    except Exception as exc:
+        logger.warning("External bank reconciliation AI review failed: %s",exc)
+        flash("External AI review could not be completed. Internal CETTP matching remains available; no reconciliation data was changed.","warning")
+        return redirect(url_for("bank_recon_period",account_id=period.account_id,month=period.period)+"#recon-ai-assistant")
+    run=BankReconAIAnalysis(period_id=period.id,engine="External AI – Complex Cases",status="Completed",examined_count=len(payload),created_by=session.get("actor_name","Unknown"))
+    db.session.add(run); db.session.flush()
+    made=0; used_b=set(); used_g=set()
+    for pair in pairs:
+        try: bid=str(pair.get("bank_id")); gid=str(pair.get("book_id"))
+        except (TypeError,ValueError,AttributeError): continue
+        b=bank_lookup.get(bid); g=book_lookup.get(gid)
+        if not b or not g or (bid,gid) not in allowed_pairs or bid in used_b or gid in used_g: continue
+        if b.match_status!="Unmatched" or g.match_status!="Unmatched" or b.source_type!="BANK" or g.source_type not in ("GL","CASHBOOK"): continue
+        if (b.currency or "TZS").upper()!=(g.currency or "TZS").upper() or abs(_bank_recon_signed_amount(b)-_bank_recon_signed_amount(g))>_Decimal("0.01"): continue
+        if BankReconAISuggestion.query.filter_by(period_id=period.id,bank_transaction_id=b.id,book_transaction_id=g.id,status="Pending Review").first(): continue
+        rationale=(str(pair.get("reason") or "External AI identified a potentially corresponding description/date pattern")[:700]+"; amount, direction and currency independently validated by CETTP")
+        db.session.add(BankReconAISuggestion(analysis_id=run.id,period_id=period.id,bank_transaction_id=bid,book_transaction_id=gid,confidence=75,source="External AI",classification="External AI – Human Review",rationale=rationale))
+        used_b.add(bid); used_g.add(gid); made+=1
+    run.suggestion_count=made; run.summary=f"External AI reviewed {len(payload)} complex bank lines and returned {made} candidate suggestion(s); all require human confirmation."
+    _bank_recon_audit(period.id,"External AI complex-case review",run.summary)
+    db.session.commit()
+    flash(run.summary,"success" if made else "info")
+    return redirect(url_for("bank_recon_period",account_id=period.account_id,month=period.period)+"#recon-ai-assistant")
+
+
+@app.route("/bank-reconciliation/period/<int:period_id>/ai-suggestions/<int:suggestion_id>/accept", methods=["POST"])
+def bank_recon_ai_accept(period_id,suggestion_id):
+    _bank_recon_access()
+    period=BankReconPeriod.query.get_or_404(period_id)
+    suggestion=BankReconAISuggestion.query.filter_by(id=suggestion_id,period_id=period.id).first_or_404()
+    if period.status in ("Approved","Locked") or suggestion.status!="Pending Review": abort(403)
+    bank=BankReconTransaction.query.get_or_404(suggestion.bank_transaction_id)
+    book=BankReconTransaction.query.get_or_404(suggestion.book_transaction_id)
+    already_linked = BankReconMatchItem.query.filter(BankReconMatchItem.transaction_id.in_([bank.id, book.id])).first()
+    if bank.match_status!="Unmatched" or book.match_status!="Unmatched" or already_linked:
+        suggestion.status="Stale – Transaction Used"; suggestion.decided_at=datetime.utcnow(); suggestion.decided_by=session.get("actor_name","Unknown")
+        db.session.commit(); flash("Suggestion was not applied because one transaction is no longer unmatched or is already linked to a match.","warning")
+        return redirect(url_for("bank_recon_period",account_id=period.account_id,month=period.period)+"#recon-ai-assistant")
+    if bank.source_type!="BANK" or book.source_type not in ("GL","CASHBOOK") or (bank.currency or "TZS").upper()!=(book.currency or "TZS").upper() or abs(_bank_recon_signed_amount(bank)-_bank_recon_signed_amount(book))>_Decimal("0.01"):
+        abort(400)
+    match_method=f"Human accepted CETTP AI suggestion #{suggestion.id}: {suggestion.rationale or ''}"[:255]
+    match=BankReconMatch(period_id=period.id,match_type="one-to-one",method=match_method,confidence=f"AI {float(suggestion.confidence):.1f}% Confirmed",amount=abs(_bank_recon_signed_amount(bank)),created_by=session.get("actor_name"))
+    db.session.add(match); db.session.flush()
+    db.session.add_all([BankReconMatchItem(match_id=match.id,transaction_id=bank.id),BankReconMatchItem(match_id=match.id,transaction_id=book.id)])
+    bank.match_status="Matched"; book.match_status="Matched"
+    suggestion.status="Accepted"; suggestion.decided_at=datetime.utcnow(); suggestion.decided_by=session.get("actor_name","Unknown")
+    _bank_recon_audit(period.id,"AI suggestion accepted",f"Suggestion {suggestion.id}; match {match.id}; bank transaction {bank.id}; GL/Cashbook transaction {book.id}; confidence {suggestion.confidence}%; accepted by {session.get('actor_name','Unknown')}")
+    db.session.commit(); flash("AI suggestion validated and matched after your confirmation.","success")
+    return redirect(url_for("bank_recon_period",account_id=period.account_id,month=period.period)+"#recon-ai-assistant")
+
+
+@app.route("/bank-reconciliation/period/<int:period_id>/ai-suggestions/<int:suggestion_id>/reject", methods=["POST"])
+def bank_recon_ai_reject(period_id,suggestion_id):
+    _bank_recon_access()
+    suggestion=BankReconAISuggestion.query.filter_by(id=suggestion_id,period_id=period_id).first_or_404()
+    if suggestion.status!="Pending Review": abort(403)
+    suggestion.status="Rejected"; suggestion.decided_at=datetime.utcnow(); suggestion.decided_by=session.get("actor_name","Unknown")
+    _bank_recon_audit(period_id,"AI suggestion rejected",f"Suggestion {suggestion.id}; rejected by {suggestion.decided_by}")
+    db.session.commit(); flash("Suggestion rejected and recorded in the audit trail.","info")
+    period=BankReconPeriod.query.get_or_404(period_id)
+    return redirect(url_for("bank_recon_period",account_id=period.account_id,month=period.period)+"#recon-ai-assistant")
 
 
 @app.route("/bank-reconciliation/period/<int:period_id>/balances", methods=["POST"])
