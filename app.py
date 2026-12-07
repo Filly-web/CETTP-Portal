@@ -5730,7 +5730,8 @@ def _bank_recon_pick(row, aliases):
 
 def _bank_recon_signed_amount(tx):
     """Canonical cash impact: increases to cash are positive on both sources.
-    Bank = credit less debit; GL/Cashbook = debit less credit.
+    Bank statement: credit/deposit positive, debit/withdrawal negative.
+    GL/Cashbook: debit/increase positive, credit/decrease negative.
     """
     debit=_Decimal(str(getattr(tx, "debit", 0) or 0))
     credit=_Decimal(str(getattr(tx, "credit", 0) or 0))
@@ -5777,23 +5778,22 @@ def _bank_recon_import_rows(period, source_type, filename, rows, is_opening_item
                     amount=abs(raw_amount) if source_type=="BANK" else -abs(raw_amount)
                     credit=abs(raw_amount)
                 else:
-                    # Amount-only source convention:
-                    # - GL/Cashbook: positive = debit (cash increases); negative = credit.
-                    # - Bank statement: positive = debit/withdrawal (cash decreases);
-                    #   negative = credit/deposit (cash increases).
-                    # Convert both sources into one canonical cash-impact sign:
-                    # cash increases are positive; cash decreases are negative.
-                    if source_type=="BANK":
-                        amount=-raw_amount
-                        if amount < 0:
-                            debit=abs(amount)
-                        elif amount > 0:
+                    # Amount-only source convention supplied by the user:
+                    # - Bank statement: positive = credit/deposit (cash increases);
+                    #   negative = debit/withdrawal (cash decreases).
+                    # - GL/Cashbook: positive = debit (cash increases);
+                    #   negative = credit (cash decreases).
+                    # Both are already expressed as canonical cash impact; preserve sign.
+                    amount=raw_amount
+                    if amount > 0:
+                        if source_type=="BANK":
                             credit=abs(amount)
-                    else:
-                        amount=raw_amount
-                        if amount > 0:
+                        else:
                             debit=abs(amount)
-                        elif amount < 0:
+                    elif amount < 0:
+                        if source_type=="BANK":
+                            debit=abs(amount)
+                        else:
                             credit=abs(amount)
             else:
                 amount=(credit-debit) if source_type=="BANK" else (debit-credit)
@@ -6612,7 +6612,7 @@ def bank_recon_manual_group_match(period_id):
     book_total=sum((_bank_recon_signed_amount(t) for t in book_txs),_Decimal("0.00"))
     variance=bank_total-book_total
     if abs(variance)>_Decimal("0.01"):
-        flash(f"Manual allocation rejected: net cash movements do not agree. Bank net cash impact: {bank_total:,.2f}; GL/Cashbook net cash impact: {book_total:,.2f}; unreconciled difference: {variance:,.2f}. Check the source sign convention (Bank positive = debit/withdrawal; GL/Cashbook positive = debit/increase in cash), then re-import any amount-only batch created under the previous convention.","danger")
+        flash(f"Manual allocation rejected: net cash movements do not agree. Bank net cash impact: {bank_total:,.2f}; GL/Cashbook net cash impact: {book_total:,.2f}; unreconciled difference: {variance:,.2f}. Expected convention: Bank positive = credit/deposit and negative = debit/withdrawal; GL/Cashbook positive = debit/increase in cash and negative = credit/decrease in cash. Re-import amount-only bank batches created under the previous reversed convention.","danger")
         return redirect(url_for("bank_recon_period",account_id=period.account_id,month=period.period))
     # Remove any machine-generated proposals touched by the selected pending-review lines.
     pending_ids=[t.id for t in txs if t.match_status=="Pending Review"]
