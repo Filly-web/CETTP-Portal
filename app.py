@@ -5777,14 +5777,24 @@ def _bank_recon_import_rows(period, source_type, filename, rows, is_opening_item
                     amount=abs(raw_amount) if source_type=="BANK" else -abs(raw_amount)
                     credit=abs(raw_amount)
                 else:
-                    # Amount-only files are expected to supply this canonical signed amount.
-                    amount=raw_amount
+                    # Amount-only source convention:
+                    # - GL/Cashbook: positive = debit (cash increases); negative = credit.
+                    # - Bank statement: positive = debit/withdrawal (cash decreases);
+                    #   negative = credit/deposit (cash increases).
+                    # Convert both sources into one canonical cash-impact sign:
+                    # cash increases are positive; cash decreases are negative.
                     if source_type=="BANK":
-                        if amount < 0: debit=abs(amount)
-                        else: credit=abs(amount)
+                        amount=-raw_amount
+                        if amount < 0:
+                            debit=abs(amount)
+                        elif amount > 0:
+                            credit=abs(amount)
                     else:
-                        if amount > 0: debit=abs(amount)
-                        else: credit=abs(amount)
+                        amount=raw_amount
+                        if amount > 0:
+                            debit=abs(amount)
+                        elif amount < 0:
+                            credit=abs(amount)
             else:
                 amount=(credit-debit) if source_type=="BANK" else (debit-credit)
             if amount==0 and debit==0 and credit==0: continue
@@ -6602,7 +6612,7 @@ def bank_recon_manual_group_match(period_id):
     book_total=sum((_bank_recon_signed_amount(t) for t in book_txs),_Decimal("0.00"))
     variance=bank_total-book_total
     if abs(variance)>_Decimal("0.01"):
-        flash(f"Manual allocation rejected. Bank cash-impact total {bank_total:,.2f} and GL/Cashbook cash-impact total {book_total:,.2f} must agree. Difference: {variance:,.2f}.","danger")
+        flash(f"Manual allocation rejected: net cash movements do not agree. Bank net cash impact: {bank_total:,.2f}; GL/Cashbook net cash impact: {book_total:,.2f}; unreconciled difference: {variance:,.2f}. Check the source sign convention (Bank positive = debit/withdrawal; GL/Cashbook positive = debit/increase in cash), then re-import any amount-only batch created under the previous convention.","danger")
         return redirect(url_for("bank_recon_period",account_id=period.account_id,month=period.period))
     # Remove any machine-generated proposals touched by the selected pending-review lines.
     pending_ids=[t.id for t in txs if t.match_status=="Pending Review"]
