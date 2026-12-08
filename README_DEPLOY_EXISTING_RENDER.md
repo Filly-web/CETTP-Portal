@@ -6,13 +6,13 @@ This package is arranged with the application files at the ZIP root. In particul
 
 1. Back up the current production database before deploying.
 2. Extract this ZIP. The files `app.py`, `requirements.txt`, `Procfile`, `runtime.txt`, `templates/` and `static/` should be directly inside the repository root (not inside another nested `CETTP_Integrated/` directory).
-3. Update the existing GitHub repository with these files. Do not create a new Render service or a new database.
-4. In the existing Render Web Service, keep the current database attachment and environment variables unchanged. In particular, do not change `DATABASE_URL` or `SECRET_KEY`.
-5. Confirm the existing service's Root Directory is blank (repository root). Use:
+3. Replace the existing application source with the extracted package using your established ZIP deployment workflow. Do not create a new Render service or a new database.
+4. Keep the current database attachment and all existing environment variables unchanged. In particular, do not change `DATABASE_URL`, `SECRET_KEY`, Gmail settings, or scheduler tokens.
+5. Keep the existing application root and configured build/start commands. If the service requires a build command, use:
    - Build command: `pip install -r requirements.txt`
    - Start command: `gunicorn app:app`
-6. Deploy the existing service. Check `/health` and review Render Logs after deployment.
-7. Sign in as an Initiator, create one test request with the mandatory cancelled invoice/EFD attachment, and confirm that it appears in the Tax Compliance Case Register and Notifications.
+6. Deploy the existing service through its current deployment process. Check `/health` and review Render Logs after deployment.
+7. Sign in as an Initiator and run the release acceptance checks, including one EFD invoice request and one cancellation/endorsement case. Confirm each appears only under the submitting initiator.
 
 ## What this release addresses
 

@@ -1400,21 +1400,110 @@ def dashboard():
 def initiator_dashboard():
     if session.get("role") != "initiator":
         return redirect(url_for("home"))
-    base = _initiator_case_query()
-    all_cases = base.order_by(Case.created_at.desc()).all()
-    overdue_days = max(1, int(os.environ.get("CETTP_OVERDUE_DAYS", "5")))
+    email = _initiator_email()
+    cases = _initiator_case_query().order_by(Case.created_at.desc()).all()
+    invoices = (EFDInvoiceRequest.query.filter(func.lower(EFDInvoiceRequest.requester_email) == email)
+                .order_by(EFDInvoiceRequest.created_at.desc()).all()) if email else []
+    try:
+        overdue_days = max(1, int(os.environ.get("CETTP_OVERDUE_DAYS", "5")))
+    except (TypeError, ValueError):
+        overdue_days = 5
     cutoff = datetime.utcnow() - timedelta(days=overdue_days)
+
+    def case_group(c):
+        status = (c.workflow_status or "").strip().lower()
+        if status == "draft": return "drafts"
+        if status in ("returned for clarification", "returned", "returned to initiator"): return "returned"
+        if status in ("closed", "tra approved"): return "completed"
+        if status in ("tra rejected", "rejected", "cancelled", "archived"): return "excluded"
+        if c.created_at and c.created_at <= cutoff: return "overdue"
+        if status in ("initiated", "under tax review", "approved for tra processing", "submitted to tra", "processing", "resubmitted"):
+            return "awaiting"
+        return "awaiting" if status else "awaiting"
+
+    def invoice_group(item):
+        status = (item.status or "").strip().lower()
+        if status == "draft": return "drafts"
+        if status in ("returned for amendment", "returned to initiator"): return "returned"
+        if status == "completed" and item.processed_file_data: return "completed"
+        if status in ("rejected", "deleted", "cancelled", "archived"): return "excluded"
+        if item.created_at and item.created_at <= cutoff: return "overdue"
+        return "awaiting"
+
+    groups = [case_group(c) for c in cases] + [invoice_group(i) for i in invoices]
     counts = {
-        "all": len(all_cases),
-        "drafts": sum(1 for c in all_cases if c.workflow_status == "Draft"),
-        "awaiting": sum(1 for c in all_cases if c.workflow_status in ("Initiated", "Under Tax Review", "Approved for TRA Processing", "Submitted to TRA")),
-        "returned": sum(1 for c in all_cases if c.workflow_status == "Returned for Clarification"),
-        "completed": sum(1 for c in all_cases if c.workflow_status in ("Closed", "TRA Approved")),
-        "overdue": sum(1 for c in all_cases if c.workflow_status not in ("Closed", "TRA Approved", "TRA Rejected", "Draft") and c.created_at <= cutoff),
+        "all": len(cases) + len(invoices),
+        "drafts": groups.count("drafts"),
+        "awaiting": groups.count("awaiting"),
+        "returned": groups.count("returned"),
+        "completed": groups.count("completed"),
+        "overdue": groups.count("overdue"),
     }
-    unread = InitiatorNotification.query.filter_by(recipient_email=_initiator_email(), read_at=None).count()
-    recent = all_cases[:8]
-    return render_template("initiator_dashboard.html", counts=counts, recent=recent, overdue_days=overdue_days, unread=unread)
+    recent = []
+    for c in cases:
+        recent.append({"reference": c.reference, "request_type": c.case_type or "Cancellation/Endorsement",
+            "policy_number": c.policy_number or "—", "created_at": c.created_at, "status": c.workflow_status or "Status not recorded",
+            "updated_at": c.updated_at or c.created_at, "url": url_for("case_detail", case_id=c.id),
+            "group": case_group(c)})
+    for item in invoices:
+        policy = "—"
+        try:
+            inv = DigitalTaxInvoice.query.filter_by(request_id=item.id).first()
+            data = json.loads(inv.invoice_data) if inv and inv.invoice_data else {}
+            policy = data.get("policy_number") or data.get("policy_no") or data.get("policy") or "—"
+        except Exception:
+            pass
+        recent.append({"reference": item.reference, "request_type": "EFD Invoice", "policy_number": policy,
+            "created_at": item.created_at, "status": item.status or "Status not recorded",
+            "updated_at": item.updated_at or item.created_at, "url": url_for("efd_request_detail", request_id=item.id),
+            "group": invoice_group(item), "download_url": url_for("efd_request_processed", request_id=item.id) if item.processed_file_data and item.status == "Completed" else None})
+    recent.sort(key=lambda x: x["created_at"] or datetime.min, reverse=True)
+    unread = InitiatorNotification.query.filter_by(recipient_email=email, read_at=None).count() if email else 0
+    return render_template("initiator_dashboard.html", counts=counts, recent=recent[:10], overdue_days=overdue_days, unread=unread)
+
+
+@app.route("/initiator/requests")
+def initiator_requests():
+    if session.get("role") != "initiator":
+        return redirect(url_for("home"))
+    email = _initiator_email()
+    filter_key = (request.args.get("status") or "all").strip().lower()
+    cases = _initiator_case_query().order_by(Case.created_at.desc()).all()
+    invoices = EFDInvoiceRequest.query.filter(func.lower(EFDInvoiceRequest.requester_email) == email).order_by(EFDInvoiceRequest.created_at.desc()).all() if email else []
+    try: overdue_days = max(1, int(os.environ.get("CETTP_OVERDUE_DAYS", "5")))
+    except (TypeError, ValueError): overdue_days = 5
+    cutoff = datetime.utcnow() - timedelta(days=overdue_days)
+    rows = []
+    for c in cases:
+        status = (c.workflow_status or "").strip().lower()
+        if status == "draft": group = "drafts"
+        elif status in ("returned for clarification", "returned", "returned to initiator"): group = "returned"
+        elif status in ("closed", "tra approved"): group = "completed"
+        elif status in ("tra rejected", "rejected", "cancelled", "archived"): group = "excluded"
+        elif c.created_at and c.created_at <= cutoff: group = "overdue"
+        else: group = "awaiting"
+        rows.append({"reference":c.reference,"request_type":c.case_type or "Cancellation/Endorsement","policy_number":c.policy_number or "—","created_at":c.created_at,"status":c.workflow_status or "Status not recorded","updated_at":c.updated_at or c.created_at,"url":url_for("case_detail",case_id=c.id),"group":group,"download_url":None})
+    for item in invoices:
+        status=(item.status or "").strip().lower()
+        if status == "draft": group="drafts"
+        elif status in ("returned for amendment","returned to initiator"): group="returned"
+        elif status == "completed" and item.processed_file_data: group="completed"
+        elif status in ("rejected","deleted","cancelled","archived"): group="excluded"
+        elif item.created_at and item.created_at <= cutoff: group="overdue"
+        else: group="awaiting"
+        policy="—"
+        try:
+            inv=DigitalTaxInvoice.query.filter_by(request_id=item.id).first(); data=json.loads(inv.invoice_data) if inv and inv.invoice_data else {}
+            policy=data.get("policy_number") or data.get("policy_no") or data.get("policy") or "—"
+        except Exception: pass
+        rows.append({"reference":item.reference,"request_type":"EFD Invoice","policy_number":policy,"created_at":item.created_at,"status":item.status or "Status not recorded","updated_at":item.updated_at or item.created_at,"url":url_for("efd_request_detail",request_id=item.id),"group":group,"download_url":url_for("efd_request_processed",request_id=item.id) if item.status == "Completed" and item.processed_file_data else None})
+    rows.sort(key=lambda x:x["created_at"] or datetime.min, reverse=True)
+    if filter_key in ("drafts","awaiting","returned","completed","overdue"):
+        rows=[r for r in rows if r["group"]==filter_key]
+    elif filter_key == "cases": rows=[r for r in rows if r["request_type"] != "EFD Invoice"]
+    elif filter_key == "invoices": rows=[r for r in rows if r["request_type"] == "EFD Invoice"]
+    else: filter_key="all"
+    return render_template("initiator_requests.html", requests=rows, active_filter=filter_key, overdue_days=overdue_days)
 
 
 @app.route("/initiator/notifications")
@@ -3977,6 +4066,41 @@ def efd_request_workplace():
     return render_template("efd_request_workplace.html", requests=rows)
 
 
+@app.route("/efd-requests/<int:request_id>/start-review", methods=["POST"])
+def efd_request_start_review(request_id):
+    if session.get("role") not in ("tax", "admin"):
+        abort(403)
+    item = EFDInvoiceRequest.query.get_or_404(request_id)
+    if item.status not in ("Pending", "Resubmitted"):
+        flash("Only submitted or resubmitted requests can be moved into review.", "warning")
+        return redirect(url_for("efd_request_detail", request_id=item.id))
+    old_status = item.status
+    item.status = "Under Review"
+    item.updated_at = datetime.utcnow()
+    db.session.add(EFDRequestAudit(request_id=item.id, reference=item.reference,
+        actor=session.get("actor_name", "Tax Compliance"), action="Review commenced", comment=f"Status: {old_status} → Under Review"))
+    db.session.commit()
+    flash("Invoice request marked Under Review.", "success")
+    return redirect(url_for("efd_request_detail", request_id=item.id))
+
+
+@app.route("/efd-requests/<int:request_id>/start-processing", methods=["POST"])
+def efd_request_start_processing(request_id):
+    if session.get("role") not in ("tax", "admin"):
+        abort(403)
+    item = EFDInvoiceRequest.query.get_or_404(request_id)
+    if item.status != "Under Review":
+        flash("Start review before moving this request into processing.", "warning")
+        return redirect(url_for("efd_request_detail", request_id=item.id))
+    item.status = "Processing"
+    item.updated_at = datetime.utcnow()
+    db.session.add(EFDRequestAudit(request_id=item.id, reference=item.reference,
+        actor=session.get("actor_name", "Tax Compliance"), action="Invoice processing commenced", comment="Status: Under Review → Processing"))
+    db.session.commit()
+    flash("Invoice request marked Processing.", "success")
+    return redirect(url_for("efd_request_detail", request_id=item.id))
+
+
 @app.route("/efd-requests/<int:request_id>/request-reprocess", methods=["POST"])
 def efd_request_request_reprocess(request_id):
     """Let the original initiator send a completed invoice back to Tax Compliance."""
@@ -4119,7 +4243,7 @@ def efd_request_amend(request_id):
     if replacement_data is not None:
         item.original_filename = replacement_name
         item.original_file_data = replacement_data
-    item.status = "Pending"
+    item.status = "Resubmitted"
     item.tax_notes = None
     item.updated_at = datetime.utcnow()
     db.session.add(EFDRequestAudit(request_id=item.id, reference=item.reference, actor=_initiator_email(), action="Amended and resubmitted", comment=f"Prior status: {old_status}; attachment replaced: {'yes' if replacement_data is not None else 'no'}"))
