@@ -4216,11 +4216,16 @@ def efd_request_process(request_id):
     db.session.commit()
     subject=(f"Your corrected EFD invoice is ready: {item.reference}" if is_correction
              else f"Your EFD invoice request has been processed: {item.reference}")
-    body=((f"The administrator has corrected and reprocessed your EFD invoice. The revised processed invoice is attached to this email.\n\n"
-           if is_correction else "Your EFD invoice request has been processed. The processed invoice is attached.\n\n")
-          + f"Request: {item.reference}\nCustomer: {item.supplier_name}\n"
-          + f"Verification code: {code}\nReceipt time: {receipt}\n\n"
-          + "The latest processed invoice is also available in your CETTP Initiator Portal.")
+    initiator_portal_url = url_for("efd_request_my", _external=True)
+    body=((f"The administrator has corrected and reprocessed your EFD invoice. The revised final processed invoice is attached to this email.\n\n"
+           if is_correction else "Your digital tax invoice has been processed by Tax Compliance. The final processed invoice is attached to this email.\n\n")
+          + f"Request reference: {item.reference}\nCustomer: {item.supplier_name}\n"
+          + f"TRA verification code: {code}\nReceipt time: {receipt}\n"
+          + f"Final invoice file: {item.processed_filename or 'Processed EFD invoice.docx'}\n\n"
+          + "CETTP DOWNLOAD: You can also download the final processed invoice at any time from CETTP. "
+          + "Log in to your Initiator Portal, open 'My EFD Requests', find this request and select 'Download' "
+          + f"under the Processed Invoice column.\n\nMy EFD Requests: {initiator_portal_url}\n\n"
+          + "Please retain the attached invoice and the CETTP copy for your records.")
     email_ok, email_error = _central_send_email("efd_invoice_requests",
         "correction_reprocessed" if is_correction else "request_processed", subject, body,
         recipients=[item.requester_email], reference_id=item.id,
@@ -4243,10 +4248,15 @@ def efd_request_retry_email(request_id):
         is_correction = item.status == "Correction Requested"
         subject = (f"Your corrected EFD invoice is ready: {item.reference}" if is_correction
                    else f"Your EFD invoice request has been processed: {item.reference}")
-        body = ((f"Your corrected EFD invoice has been reprocessed. The revised invoice is attached.\n\n"
-                 if is_correction else "Your EFD invoice request has been processed. The invoice is attached.\n\n")
-                + f"Request: {item.reference}\nCustomer: {item.supplier_name}\n"
-                + "The latest invoice is also available in your CETTP Initiator Portal.")
+        initiator_portal_url = url_for("efd_request_my", _external=True)
+        body = ((f"Your corrected EFD invoice has been reprocessed. The final revised invoice is attached.\n\n"
+                 if is_correction else "Your digital tax invoice has been processed by Tax Compliance. The final invoice is attached.\n\n")
+                + f"Request reference: {item.reference}\nCustomer: {item.supplier_name}\n"
+                + f"Final invoice file: {item.processed_filename or 'Processed EFD invoice.docx'}\n\n"
+                + "CETTP DOWNLOAD: Log in to your Initiator Portal, open 'My EFD Requests', find this request "
+                + "and select 'Download' under the Processed Invoice column.\n\n"
+                + f"My EFD Requests: {initiator_portal_url}\n\n"
+                + "The final processed invoice remains available in CETTP for future download.")
         event_key = "correction_reprocessed_retry" if is_correction else "request_processed_retry"
         recipients = [item.requester_email]
     else:
