@@ -160,7 +160,7 @@ def _management_digest(user, now_local, period_label):
     return "\n".join(plain), html_body
 
 
-def send_management_digests(now_local):
+def send_management_digests(now_local, slot=None):
     """Send one digest per slot, protected against overlapping scheduler requests.
 
     PostgreSQL advisory transaction locks serialize all workers for the same
@@ -168,7 +168,10 @@ def send_management_digests(now_local):
     called, so a second worker cannot send the same slot while the first is
     working. Failed sends can be retried by a later scheduler invocation.
     """
-    slot = "morning" if now_local.hour == 8 else "evening"
+    # The caller selects the intended slot. Default preserves direct-call compatibility.
+    slot = slot or ("morning" if now_local.hour < 17 else "evening")
+    if slot not in {"morning", "evening"}:
+        raise ValueError("Digest slot must be morning or evening")
     event_key = f"management_digest_{now_local.date().isoformat()}_{'0800' if slot == 'morning' else '1700'}"
     subject = f"CETTP Daily Management Digest – {slot.title()} Overview"
     recipient = "faugusti@britam.co.tz"
@@ -310,6 +313,18 @@ def run_smart_todo_reminders(now_utc=None):
             db.session.commit()
             stats["task_reminders"] += 1
 
-    if now_local.hour in (8, 17):
-        stats["management_digest"] = send_management_digests(now_local)
+    # The external scheduler is expected to poll every 15 minutes. Use catch-up
+    # windows rather than requiring a request to arrive during exactly the 08:00
+    # or 17:00 hour: if a poll is delayed, the outstanding slot is still sent.
+    # The per-date/per-slot event key prevents duplicates across repeated polls.
+    digest_results = {}
+    if 8 <= now_local.hour < 17:
+        digest_results["morning"] = send_management_digests(now_local, slot="morning")
+    elif now_local.hour >= 17:
+        # If the morning poll was missed during an outage, deliver it first,
+        # followed by the evening snapshot. Already-sent slots are skipped.
+        digest_results["morning"] = send_management_digests(now_local, slot="morning")
+        digest_results["evening"] = send_management_digests(now_local, slot="evening")
+    stats["management_digest"] = digest_results
+    stats["checked_at_eat"] = now_local.strftime("%Y-%m-%d %H:%M:%S %Z")
     return stats
