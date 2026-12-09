@@ -1,7 +1,7 @@
 from datetime import date
 from types import SimpleNamespace
 
-from app import _bank_recon_parse_date, _bank_recon_header_key, _bank_recon_candidate_score
+from app import _bank_recon_parse_date, _bank_recon_header_key, _bank_recon_candidate_score, _bank_recon_select_exact_candidate
 
 
 def test_parse_common_bank_statement_dates():
@@ -103,3 +103,37 @@ def test_br_detailed_account_analysis_gl_report_is_recognised():
     assert rows[1]["Amount"] == 30
     assert rows.opening_balance == 1000
     assert rows.closing_balance == 1020
+
+
+def test_exact_amount_candidate_is_not_rejected_by_low_ai_confidence():
+    # A two-day posting lag with a one-day configured tolerance gives a low
+    # legacy confidence score, but remains an exact accounting candidate.
+    bank = SimpleNamespace(source_type="BANK", amount=-38626125, debit=0, credit=0, currency="TZS",
+                           transaction_date=date(2026, 11, 28), normalized_reference=None,
+                           description="PAY BT CONSOLIDATED DEBIT")
+    gl = SimpleNamespace(source_type="GL", amount=-38626125, debit=0, credit=0, currency="TZS",
+                         transaction_date=date(2026, 11, 30), normalized_reference=None,
+                         description="STAFF LOAN DEDUCTION NOVEMBER")
+    scored = _bank_recon_candidate_score(bank, gl, 1)
+    assert scored is not None
+    candidate = (scored[0], scored[1], gl, scored[2], scored[3])
+    selected, ambiguous = _bank_recon_select_exact_candidate([candidate])
+    assert selected is not None
+    assert ambiguous is False
+    assert selected[2] is gl
+
+
+def test_exact_amount_duplicate_candidates_with_same_date_require_review():
+    first = (80.0, 2, SimpleNamespace(id=1), "exact amount", False)
+    second = (82.0, 2, SimpleNamespace(id=2), "exact amount", False)
+    selected, ambiguous = _bank_recon_select_exact_candidate([first, second])
+    assert selected is first
+    assert ambiguous is True
+
+
+def test_exact_reference_can_disambiguate_same_amount_candidates():
+    nearest_without_ref = (95.0, 0, SimpleNamespace(id=1), "same amount", False)
+    later_with_ref = (75.0, 2, SimpleNamespace(id=2), "same amount and reference", True)
+    selected, ambiguous = _bank_recon_select_exact_candidate([nearest_without_ref, later_with_ref])
+    assert selected is later_with_ref
+    assert ambiguous is False

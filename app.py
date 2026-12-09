@@ -6153,6 +6153,21 @@ def _bank_recon_desc_similarity(a, b):
     jaccard=len(ta & tb)/max(1,len(ta | tb))
     return max(seq,jaccard)
 
+def _bank_recon_select_exact_candidate(candidates):
+    """Select a unique exact accounting candidate without relying on AI confidence.
+
+    Candidate tuple: (score, date_delta, transaction, reason, reference_or_cheque_match).
+    Exact reference/cheque ranks first, then nearest date. Equal top ranks are ambiguous.
+    """
+    if not candidates:
+        return None, False
+    ranked=sorted(candidates, key=lambda x:(-(1 if x[4] else 0), x[1]))
+    best=ranked[0]
+    best_rank=((1 if best[4] else 0), best[1])
+    ambiguous=sum(1 for item in ranked if ((1 if item[4] else 0), item[1])==best_rank)>1
+    return best, ambiguous
+
+
 def _bank_recon_candidate_score(bank_tx, book_tx, tolerance):
     """Score a bank-to-cashbook candidate using independent evidence; amount/direction is mandatory."""
     if bank_tx.currency and book_tx.currency and bank_tx.currency.upper()!=book_tx.currency.upper():
@@ -6470,33 +6485,30 @@ def bank_recon_match(period_id):
                 score,delta,reason,ref_match=scored
                 candidates.append((score,delta,g,reason,ref_match))
         if not candidates: continue
-        candidates.sort(key=lambda x:(-x[0],x[1]))
-        best=candidates[0]
-        tied=[c for c in candidates if c[0]==best[0] and c[1]==best[1]]
-        if len(tied)>1 or (len(candidates)>1 and best[0]-candidates[1][0]<8):
-            # Preserve the leading candidate as a review proposal; never silently choose it.
+        # Deterministic accounting match takes priority over AI/confidence scoring.
+        # Rank exact cash-impact candidates by an exact reference/cheque first, then
+        # nearest transaction date. Narration similarity is deliberately NOT allowed
+        # to veto an otherwise unique exact amount/currency/direction match.
+        best,ambiguous=_bank_recon_select_exact_candidate(candidates)
+        if ambiguous:
             score,delta,g,reason,ref_match=best
-            ambiguity_reason=("Needs review: more than one candidate has the same ranking" if len(tied)>1
-                else "Needs review: another candidate scored within 8 points")
-            proposal=BankReconMatch(period_id=period.id,method=ambiguity_reason+"; "+reason,
+            proposal=BankReconMatch(period_id=period.id,
+                method="Needs review: multiple exact amount/currency/direction candidates share the same reference/date ranking; "+reason,
                 confidence="Needs Review",amount=abs(_Decimal(str(b.amount))),created_by=session.get("actor_name"))
             db.session.add(proposal); db.session.flush()
             db.session.add_all([BankReconMatchItem(match_id=proposal.id,transaction_id=b.id),BankReconMatchItem(match_id=proposal.id,transaction_id=g.id)])
             b.match_status="Pending Review"; g.match_status="Pending Review"; used.add(g.id); proposed+=1
             continue
         score,delta,g,reason,ref_match=best
-        needs_review=score<70 or len(tied)!=1
-        match=BankReconMatch(period_id=period.id,method=(("Needs review: confidence score below 70%; " if score<70 else "Intelligent score: ")+reason),
-            confidence=("Needs Review" if needs_review else "High Confidence" if score>=90 else "Medium Confidence" if score>=80 else "Auto Matched 70%+"),
-            amount=abs(_Decimal(str(b.amount))),created_by=session.get("actor_name"))
+        # A unique exact accounting candidate is an automatic match even when
+        # its confidence score is low solely because dates/narrations differ.
+        match=BankReconMatch(period_id=period.id,
+            method="Deterministic exact amount/currency/cash-direction match; "+reason,
+            confidence="Exact Amount Match",amount=abs(_Decimal(str(b.amount))),
+            created_by=session.get("actor_name"))
         db.session.add(match); db.session.flush()
         db.session.add_all([BankReconMatchItem(match_id=match.id,transaction_id=b.id),BankReconMatchItem(match_id=match.id,transaction_id=g.id)])
-        # Automatically confirm only a unique, stronger candidate at 70% or above.
-        # Ambiguous candidates are intercepted above and remain pending review.
-        if score>=70 and len(tied)==1:
-            b.match_status="Matched"; g.match_status="Matched"
-        else:
-            b.match_status="Pending Review"; g.match_status="Pending Review"; proposed+=1
+        b.match_status="Matched"; g.match_status="Matched"
         used.add(g.id); made+=1
     # Second pass: bounded exact-sum grouped proposals (one bank line against 2 or 3 GL lines).
     # Never enumerate combinations across the full ledger: that caused Gunicorn worker timeouts.
