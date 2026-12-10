@@ -5939,12 +5939,16 @@ def _bank_recon_read_file(file_storage):
             txn_type=cell(row,"transaction")
             description=" | ".join(str(v).strip() for v in (narrative,batch,counterparty,txn_type) if v not in (None, "") and str(v).strip())
             reference=cell(row,"transaction_number") or cell(row,"document_number") or batch or ""
-            # Reconciliation convention: bank credits are positive; GL debits
-            # to the bank asset are therefore stored as negative amounts.
+            # This report is for the bank GL account: positive Accounted
+            # Amount is a debit/increase in cash; negative is a credit/decrease.
+            # Preserve the sign so bank withdrawals and GL credits are both
+            # represented as negative cash impact.
             out.append({
                 "GL Date":parsed_date, "Reference":str(reference),
                 "Transaction Description":description,
-                "Amount":-accounted,
+                "Supplier/Customer Name":str(counterparty or "").strip(),
+                "Counterparty":str(counterparty or "").strip(),
+                "Amount":accounted,
                 "Currency":cell(row,"currency") or "TZS",
             })
         if not out:
@@ -6086,6 +6090,8 @@ def _bank_recon_import_rows(period, source_type, filename, rows, is_opening_item
             desc=str(_bank_recon_pick(row,aliases["description"]) or "").strip()
             cheque=str(_bank_recon_pick(row,["Cheque Number","Cheque No","Cheque #","Chq No","Chq Number","Check Number","Check No"]) or "").strip()
             counterparty=str(_bank_recon_pick(row,["Counterparty","Counter Party","Beneficiary Name","Payer Name","Payee Name","Customer Name","Supplier Name","Supplier / Customer Name","Supplier/Customer Name","Vendor Name","Party Name","Account Name"]) or "").strip()
+            if source_type=="BANK" and not counterparty:
+                counterparty=_bank_recon_extract_payee(desc)
             tx=BankReconTransaction(period_id=period.id,batch_id=batch.id,source_type=source_type,
                 transaction_date=d,value_date=(_bank_recon_parse_date(_bank_recon_pick(row,aliases["value_date"])) if _bank_recon_pick(row,aliases["value_date"]) else None),
                 reference=ref,normalized_reference=_bank_recon_normalize_ref(ref),cheque_number=cheque,counterparty=counterparty,description=desc,
@@ -6307,15 +6313,44 @@ def _bank_recon_select_exact_candidate(candidates):
     """Select a unique exact accounting candidate without relying on AI confidence.
 
     Candidate tuple: (score, date_delta, transaction, reason, reference_or_cheque_match).
-    Exact reference/cheque ranks first, then nearest date. Equal top ranks are ambiguous.
+    Exact reference/cheque ranks first, then combined evidence score, then date proximity.
+    Equal top ranks remain ambiguous for user review.
     """
     if not candidates:
         return None, False
-    ranked=sorted(candidates, key=lambda x:(-(1 if x[4] else 0), x[1]))
+    ranked=sorted(candidates, key=lambda x:(-(1 if x[4] else 0), -x[0], x[1]))
     best=ranked[0]
-    best_rank=((1 if best[4] else 0), best[1])
-    ambiguous=sum(1 for item in ranked if ((1 if item[4] else 0), item[1])==best_rank)>1
+    best_rank=((1 if best[4] else 0), best[0], best[1])
+    ambiguous=sum(1 for item in ranked if ((1 if item[4] else 0), item[0], item[1])==best_rank)>1
     return best, ambiguous
+
+
+def _bank_recon_extract_payee(description):
+    """Extract the payee prefix from common bank narrations."""
+    text=str(description or "").strip()
+    if not text:
+        return ""
+    first=re.split(r"[|;]", text, maxsplit=1)[0].strip()
+    first=re.sub(r"^\s*\d{5,}\s+", "", first)
+    first=re.sub(r"^\s*(?:RTGS|EFT|TT|TRANSFER|PAYMENT)\s*[-:]?\s*", "", first, flags=re.I)
+    return re.sub(r"\s+", " ", first).strip(" -:|")
+
+
+def _bank_recon_party_similarity(a, b):
+    """Compare payee/supplier names ignoring legal suffixes and minor variants."""
+    ignored={"limited","ltd","company","co","plc","inc","llp","the","and","of","tz","tanzania"}
+    def tokens(value):
+        value=re.sub(r"[^a-z0-9 ]", " ", str(value or "").lower())
+        words=[w for w in value.split() if w not in ignored]
+        return {w[:-1] if len(w)>4 and w.endswith("s") else w for w in words}
+    ta,tb=tokens(a),tokens(b)
+    if not ta or not tb:
+        return 0.0
+    overlap=len(ta & tb)
+    containment=overlap/max(1,min(len(ta),len(tb)))
+    jaccard=overlap/max(1,len(ta | tb))
+    sequence=SequenceMatcher(None," ".join(sorted(ta))," ".join(sorted(tb))).ratio()
+    return max(containment*0.88,jaccard,sequence)
 
 
 def _bank_recon_candidate_score(bank_tx, book_tx, tolerance):
@@ -6334,6 +6369,10 @@ def _bank_recon_candidate_score(bank_tx, book_tx, tolerance):
     cp_a=(getattr(bank_tx,"counterparty",None) or "").strip().lower()
     cp_b=(getattr(book_tx,"counterparty",None) or "").strip().lower()
     cp_match=bool(cp_a and cp_b and _bank_recon_desc_similarity(cp_a,cp_b)>=0.80)
+    bank_payee=cp_a or _bank_recon_extract_payee(bank_tx.description)
+    supplier_name=cp_b
+    party_similarity=_bank_recon_party_similarity(bank_payee,supplier_name)
+    party_strong=bool(bank_payee and supplier_name and party_similarity>=0.78)
     # Date may differ across posting/value dates; an exact cheque/reference can bridge a wider gap.
     if delta>max(tolerance,7) and not (ref_match or cheque_match):
         return None
@@ -6342,11 +6381,15 @@ def _bank_recon_candidate_score(bank_tx, book_tx, tolerance):
     # transaction fail (e.g. bank 28-Nov vs GL 30-Nov).
     date_score=max(0,30-(5*delta)) if delta<=tolerance else 0
     desc_score=5*desc
-    score=min(100,60+date_score+(10 if ref_match else 0)+(10 if cheque_match else 0)+(5 if cp_match else 0)+desc_score)
+    party_score=18*party_similarity if bank_payee and supplier_name else 0
+    score=min(100,60+date_score+(10 if ref_match else 0)+(10 if cheque_match else 0)+(5 if cp_match else 0)+desc_score+party_score)
     reasons=["Exact cash-impact amount and currency", "Correct correspondence: GL debit ↔ Bank credit; GL credit ↔ Bank debit", ("Same date" if delta==0 else f"Date difference: {delta} day(s)")]
     if ref_match: reasons.append("Reference number agrees")
     if cheque_match: reasons.append("Cheque number agrees")
     if cp_match: reasons.append("Counterparty agrees")
+    if bank_payee and supplier_name:
+        reasons.append(f"Payee/supplier name similarity {party_similarity:.0%}")
+        if party_strong: reasons.append("Strong payee-to-supplier name match")
     if desc>=0.55: reasons.append(f"Narration similarity {desc:.0%}")
     return round(score,1),delta,"; ".join(reasons),ref_match or cheque_match
 

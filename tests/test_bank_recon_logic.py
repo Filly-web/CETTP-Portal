@@ -125,7 +125,7 @@ def test_exact_amount_candidate_is_not_rejected_by_low_ai_confidence():
 
 def test_exact_amount_duplicate_candidates_with_same_date_require_review():
     first = (80.0, 2, SimpleNamespace(id=1), "exact amount", False)
-    second = (82.0, 2, SimpleNamespace(id=2), "exact amount", False)
+    second = (80.0, 2, SimpleNamespace(id=2), "exact amount", False)
     selected, ambiguous = _bank_recon_select_exact_candidate([first, second])
     assert selected is first
     assert ambiguous is True
@@ -174,3 +174,32 @@ def test_value_date_is_used_when_operational_date_is_blank():
     if value in (None, ""):
         value = _bank_recon_pick(row, ["Value Date", "Value date"])
     assert _bank_recon_parse_date(value) == date(2026, 11, 30)
+
+
+def test_bank_payee_prefix_is_extracted_from_statement_narration():
+    from app import _bank_recon_extract_payee
+    assert _bank_recon_extract_payee("3315253  EAGLE SURVEYORS LOSS ASSESSORS|DCB COMMERCIAL BANK|RTGS|INV 11006000063") == "EAGLE SURVEYORS LOSS ASSESSORS"
+
+
+def test_supplier_name_matching_handles_minor_legal_and_plural_differences():
+    from app import _bank_recon_party_similarity
+    assert _bank_recon_party_similarity("EAGLE SURVEYORS LOSS ASSESSORS", "EAGLE SURVEYORS AND LOSS ASSESSORS") >= 0.78
+    assert _bank_recon_party_similarity("MA SOLUTIONS LIMITED", "MA SOLUTION LIMITED") >= 0.78
+
+
+def test_br_gl_bank_account_amount_sign_is_preserved_for_cash_impact():
+    from io import BytesIO
+    from datetime import datetime
+    from openpyxl import Workbook
+    from werkzeug.datastructures import FileStorage
+    from app import _bank_recon_read_file
+    wb=Workbook(); ws=wb.active
+    headers={1:"GL Date",13:"Posting Date",15:"Document Number",23:"Batch Name",27:"Supplier/Customer Name",30:"Transaction Source",33:"Transaction",36:"Transaction Description",44:"Accounted Amount",47:"Accounted Currency"}
+    ws.cell(1,1,"BR Detailed Account Analysis Report")
+    for col,value in headers.items(): ws.cell(2,col,value)
+    ws.cell(3,1,datetime(2026,11,6)); ws.cell(3,15,192469); ws.cell(3,27,"EAGLE SURVEYORS AND LOSS ASSESSORS")
+    ws.cell(3,44,-2452500); ws.cell(3,47,"TZS")
+    stream=BytesIO(); wb.save(stream); wb.close(); stream.seek(0)
+    rows=_bank_recon_read_file(FileStorage(stream=stream,filename="MAIN GL.xlsx"))
+    assert rows[0]["Amount"] == -2452500
+    assert rows[0]["Counterparty"] == "EAGLE SURVEYORS AND LOSS ASSESSORS"
