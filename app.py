@@ -5956,9 +5956,19 @@ def _bank_recon_read_file(file_storage):
     if _bank_recon_header_row_score(matrix[header_index]) < 2:
         raise ValueError("Could not confidently identify the transaction table headings. Use Assisted/Manual Mapping or check that the file contains a transaction table.")
     rows=[]
+    summary_markers=(
+        "total of entries", "report total", "grand total", "statement total",
+        "total transactions", "closing balance", "opening balance",
+        "balance brought forward", "balance carried forward", "balance b/f", "balance c/f",
+    )
     for row in matrix[header_index+1:]:
         if not any(v is not None and str(v).strip() for v in row): continue
         if _bank_recon_header_row_score(row) >= 2: continue
+        # Bank statements commonly append totals and closing-balance lines
+        # below the transaction table. They are not transactions and often
+        # intentionally have no transaction date.
+        row_text=" ".join(str(v).strip().lower() for v in row if v is not None and str(v).strip())
+        if any(marker in row_text for marker in summary_markers): continue
         rows.append({headers[i] if i<len(headers) and headers[i] else f"Column {i+1}": (row[i] if i<len(row) else None) for i in range(len(headers))})
     return _BankReconImportRows(rows)
 
@@ -5981,10 +5991,19 @@ def _bank_recon_header_key(value):
     return re.sub(r"[^a-z0-9]", "", str(value or "").strip().lower())
 
 def _bank_recon_pick(row, aliases):
+    """Pick the first populated value from a list of normalized column aliases.
+
+    Skipping blank cells is important for bank exports that contain both an
+    operational date and a value date: use the preferred operational date,
+    but fall back cleanly when that cell is blank.
+    """
     lowered={_bank_recon_header_key(k):v for k,v in row.items()}
     for alias in aliases:
         key=_bank_recon_header_key(alias)
-        if key in lowered: return lowered[key]
+        if key in lowered:
+            value=lowered[key]
+            if value is not None and str(value).strip() != "":
+                return value
     return None
 
 def _bank_recon_signed_amount(tx):
@@ -6001,8 +6020,11 @@ def _bank_recon_signed_amount(tx):
 
 def _bank_recon_import_rows(period, source_type, filename, rows, is_opening_item=False):
     aliases={
-      "date":["Transaction Date","Date","GL Date","Accounting Date","Posting Date","Document Date","Journal Date","Effective Date","TransactionDate","PostingDate","Trans Date","Trans Dt","Txn Date","Value Dt","Entry Date","Created Date"],
-      "value_date":["Value Date","Value date","ValueDate"],
+      # Prefer the bank's operational/transaction date. Value Date is a
+      # fallback only, because it can legitimately differ from the date the
+      # transaction was processed (and may fall in another reconciliation month).
+      "date":["Operation Date","Oper. Date","Oper Date","Operational Date","Transaction Date","Transaction Dt","Trans Date","Trans. Date","Trans Dt","Txn Date","Date","GL Date","Accounting Date","Posting Date","Document Date","Journal Date","Effective Date","TransactionDate","PostingDate","Value Dt","Value Date","Entry Date","Created Date"],
+      "value_date":["Value Date","Value date","ValueDate","Value Dt","Value Dt."],
       "reference":["Reference Number","Reference","Transaction Number","Document Number","Receipt Number","Voucher Number","Journal Number","Transaction ID","Bank Reference","Bank Ref","Ref No","Ref","Cheque No","Chq No","Batch Reference","External Reference"],
       "description":["Transaction Description","Description","Narration","Narrative","Batch Name","Supplier / Customer Name","Details","Particulars","Transaction Details","Remarks","Transaction Particulars","Payment Details","Beneficiary","Payer","Payee","Transaction Narrative"],
       "debit":["Debit","Dr","Debit Amount","Debit (TZS)","Debit Amount (TZS)","DR Amount","Withdrawal","Withdrawals","Paid Out","Payment","Money Out"],
@@ -6018,7 +6040,10 @@ def _bank_recon_import_rows(period, source_type, filename, rows, is_opening_item
     count=0
     for idx,row in enumerate(rows, start=2):
         try:
-            d=_bank_recon_parse_date(_bank_recon_pick(row,aliases["date"]))
+            date_value=_bank_recon_pick(row,aliases["date"])
+            if date_value in (None, ""):
+                date_value=_bank_recon_pick(row,aliases["value_date"])
+            d=_bank_recon_parse_date(date_value)
             if not is_opening_item and d.strftime("%Y-%m") != period.period:
                 raise ValueError(f"Transaction date {d} is outside reconciliation month {period.period}. For older unresolved items, select Import as opening outstanding items.")
             debit=_bank_recon_money(_bank_recon_pick(row,aliases["debit"]))

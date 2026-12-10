@@ -1,4 +1,4 @@
-# V3.12.40 – Tax Knowledge Library
+# V3.12.40 – Tax Tips
 
 - Digital library entrance with category bookshelves and designed book covers.
 - Published article reading view and related-book navigation.

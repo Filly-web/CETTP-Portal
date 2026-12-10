@@ -27,7 +27,7 @@
    <div class="sidebar-section">WORKSPACE</div>
    {% if session.get('is_admin') %}<a class="side-link {{ 'active' if request.endpoint == 'admin_users' else '' }}" href="{{ url_for('admin_users') }}"><i class="bi bi-people"></i><span>User Management</span></a>{% endif %}
    <a class="side-link {{ 'active' if request.endpoint in ['dashboard','initiator_dashboard'] else '' }}" href="{{ url_for('dashboard') if current_role == 'tax' else url_for('initiator_dashboard') }}"><i class="bi bi-grid-1x2"></i><span>Overview</span></a>
-   <a class="side-link {{ 'active' if request.endpoint and request.endpoint.startswith('tax_library') else '' }}" href="{{ url_for('tax_library') }}"><i class="bi bi-bookshelf"></i><span>Tax Knowledge Library</span></a>
+   <a class="side-link {{ 'active' if request.endpoint and request.endpoint.startswith('tax_library') else '' }}" href="{{ url_for('tax_library') }}"><i class="bi bi-bookshelf"></i><span>Tax Tips</span></a>
    {% if current_role == 'tax' %}<a class="side-link {{ 'active' if request.endpoint and request.endpoint.startswith('smart_todo') else '' }}" href="{{ url_for('smart_todo') }}"><i class="bi bi-check2-square"></i><span>Smart to Do List</span></a>{% endif %}
    <a class="side-link {{ 'active' if request.endpoint in ['new_case','cases','case_detail'] else '' }}" href="{{ url_for('cases') if current_role == 'initiator' else url_for('new_case') }}"><i class="bi bi-folder2-open"></i><span>{{ 'My Requests' if current_role == 'initiator' else 'New Case' }}</span></a>
    {% if current_role == 'initiator' %}

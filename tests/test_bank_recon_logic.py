@@ -137,3 +137,40 @@ def test_exact_reference_can_disambiguate_same_amount_candidates():
     selected, ambiguous = _bank_recon_select_exact_candidate([nearest_without_ref, later_with_ref])
     assert selected is later_with_ref
     assert ambiguous is False
+
+
+def test_oper_date_and_value_date_bank_statement_headers_are_detected():
+    from io import BytesIO
+    from datetime import datetime, date
+    from openpyxl import Workbook
+    from werkzeug.datastructures import FileStorage
+    from app import _bank_recon_read_file, _bank_recon_pick, _bank_recon_parse_date
+
+    wb = Workbook()
+    ws = wb.active
+    ws.append(["Oper. Date", "Value date", "Description", "Reference", "Debit", "Credit", "Balance"])
+    ws.append([datetime(2026, 11, 2), datetime(2026, 11, 2), "Transfer received", "S743974", None, 1321600, 88115336.43])
+    ws.append([datetime(2026, 11, 18), datetime(2026, 10, 19), "Cash deposit reversal", "S678960", 236000, None, 88461076.43])
+    ws.append([None, None, "Total of entries", None, 236000, 3441460, None])
+    ws.append(["Closing Balance as at 30.11.2026", None, None, None, None, None, 89999196.43])
+    stream = BytesIO()
+    wb.save(stream)
+    wb.close()
+    stream.seek(0)
+
+    rows = _bank_recon_read_file(FileStorage(stream=stream, filename="30.11.2026.xlsx"))
+    assert len(rows) == 2  # Summary and closing-balance rows are excluded.
+    date_aliases = ["Operation Date", "Oper. Date", "Oper Date", "Transaction Date", "Date", "Value Date"]
+    # Operational date takes precedence over a different value date.
+    assert _bank_recon_parse_date(_bank_recon_pick(rows[0], date_aliases)) == date(2026, 11, 2)
+    assert _bank_recon_parse_date(_bank_recon_pick(rows[1], date_aliases)) == date(2026, 11, 18)
+
+
+def test_value_date_is_used_when_operational_date_is_blank():
+    from datetime import date
+    from app import _bank_recon_pick, _bank_recon_parse_date
+    row = {"Oper. Date": None, "Value date": "30.11.2026"}
+    value = _bank_recon_pick(row, ["Operation Date", "Oper. Date", "Transaction Date"])
+    if value in (None, ""):
+        value = _bank_recon_pick(row, ["Value Date", "Value date"])
+    assert _bank_recon_parse_date(value) == date(2026, 11, 30)
