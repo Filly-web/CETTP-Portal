@@ -6107,6 +6107,78 @@ def _bank_recon_import_rows(period, source_type, filename, rows, is_opening_item
     _bank_recon_audit(period.id,"Import",f"{source_type}: {filename}; {count} transactions")
     return count
 
+
+@app.route("/bank-reconciliation/period/<int:period_id>/transfer-detection", methods=["GET", "POST"])
+def bank_recon_transfer_detection(period_id):
+    _bank_recon_access()
+    period = BankReconPeriod.query.get_or_404(period_id)
+    if request.method == "POST":
+        item = BankReconTransferDetection.query.filter_by(id=request.form.get("detection_id", type=int), period_id=period_id).first_or_404()
+        decision = (request.form.get("decision") or "").strip()
+        if decision not in {"Confirmed Reversal", "Confirmed Transfer", "Possible Duplicate", "Dismissed"}:
+            flash("Please select a valid review decision.", "warning")
+            return redirect(url_for("bank_recon_transfer_detection", period_id=period_id))
+        item.review_status = decision
+        item.reviewer = session.get("user_email") or session.get("username") or "Current user"
+        item.reviewer_comment = (request.form.get("comment") or "").strip()[:4000]
+        item.reviewed_at = datetime.utcnow()
+        db.session.add(BankReconAuditLog(period_id=period_id, action="GL transfer/reversal review", details=f"Detection {item.id}: {decision}; {item.reviewer_comment}", actor=item.reviewer))
+        db.session.commit()
+        flash("Detection review decision saved to the reconciliation audit trail.", "success")
+        return redirect(url_for("bank_recon_transfer_detection", period_id=period_id))
+    # GL/CASHBOOK transactions only; detection proposes links, never reconciles or posts.
+    entries = BankReconTransaction.query.filter_by(period_id=period_id).filter(BankReconTransaction.source_type.in_(["GL", "CASHBOOK"])).order_by(BankReconTransaction.transaction_date, BankReconTransaction.id).all()
+    found = []
+    for a in entries:
+        for b in entries:
+            if b.id <= a.id or a.currency != b.currency:
+                continue
+            amt_a, amt_b = abs(float(a.amount or 0)), abs(float(b.amount or 0))
+            if not amt_a or abs(amt_a-amt_b) > 0.01:
+                continue
+            da = (a.description or "").lower()
+            dbb = (b.description or "").lower()
+            ra = (a.reference or "").strip().lower()
+            rb = (b.reference or "").strip().lower()
+            reversal_terms = ("reverse", "reversal", "failed transfer", "transfer return", "returned transfer")
+            ref_link = bool(ra and ra in dbb) or bool(rb and rb in da)
+            reversal_text = any(t in da or t in dbb for t in reversal_terms)
+            days = abs((b.transaction_date-a.transaction_date).days)
+            opposite = (float(a.debit or 0) > 0 and float(b.credit or 0) > 0) or (float(a.credit or 0) > 0 and float(b.debit or 0) > 0)
+            same_direction = (float(a.debit or 0) > 0 and float(b.debit or 0) > 0) or (float(a.credit or 0) > 0 and float(b.credit or 0) > 0)
+            score = (45 if ref_link else 0) + (25 if reversal_text else 0) + (20 if opposite else 10 if same_direction else 0) + (10 if days <= 14 else 5 if days <= 60 else 0)
+            if score < 35:
+                continue
+            classification = "Likely Reversal" if (opposite and (ref_link or reversal_text)) else "Possible Duplicate / Incorrect Reversal" if same_direction else "Transfer Relationship – Review"
+            explanation = f"Same absolute amount and currency; date gap {days} day(s); reference link={'yes' if ref_link else 'no'}; reversal wording={'yes' if reversal_text else 'no'}; debit/credit direction={'opposite' if opposite else 'same' if same_direction else 'unclear'}. This is a candidate only; verify statement movement."
+            item = BankReconTransferDetection.query.filter_by(period_id=period_id, original_gl_id=a.id, related_gl_id=b.id).first()
+            if not item:
+                item = BankReconTransferDetection(period_id=period_id, original_gl_id=a.id, related_gl_id=b.id, classification=classification, confidence_score=score, explanation=explanation)
+                db.session.add(item)
+            else:
+                item.classification, item.confidence_score, item.explanation = classification, score, explanation
+            found.append(item)
+    db.session.commit()
+    return render_template("bank_recon_transfer_detection.html", period=period, account=BankReconAccount.query.get(period.account_id), detections=found)
+
+
+class BankReconTransferDetection(db.Model):
+    """Auditable, user-reviewed relationship between GL transfer/reversal entries."""
+    __tablename__ = "bank_recon_transfer_detections"
+    id = db.Column(db.Integer, primary_key=True)
+    period_id = db.Column(db.Integer, db.ForeignKey("bank_recon_periods.id"), nullable=False, index=True)
+    original_gl_id = db.Column(db.Integer, nullable=False, index=True)
+    related_gl_id = db.Column(db.Integer, nullable=False, index=True)
+    classification = db.Column(db.String(50), nullable=False, default="Review")
+    confidence_score = db.Column(db.Integer, nullable=False, default=0)
+    explanation = db.Column(db.Text, nullable=False)
+    review_status = db.Column(db.String(30), nullable=False, default="Pending")
+    reviewer = db.Column(db.String(160))
+    reviewer_comment = db.Column(db.Text)
+    reviewed_at = db.Column(db.DateTime)
+    created_at = db.Column(db.DateTime, nullable=False, default=datetime.utcnow)
+    __table_args__ = (UniqueConstraint("period_id", "original_gl_id", "related_gl_id", name="uq_transfer_detection_pair"),)
+
 @app.route("/bank-reconciliation")
 def bank_recon_home():
     _bank_recon_access()
@@ -6871,6 +6943,10 @@ def bank_recon_match_review_bulk_confirm(period_id):
                 tx.match_status="Unmatched"
             for item in items:
                 db.session.delete(item)
+            # Flush child deletions before deleting the parent match. Without
+            # this, SQLAlchemy may issue the parent DELETE first because the
+            # model has no ORM relationship defining dependency ordering.
+            db.session.flush()
             db.session.delete(proposal)
             _bank_recon_audit(period.id,"Bulk match rejected",
                 f"Match {proposal.id}; {len(items)} transaction lines returned to unmatched; reviewer note={reviewer_note or 'Bulk rejection'}")
@@ -6899,6 +6975,8 @@ def bank_recon_match_review(match_id):
         for t in txs:
             if t: t.match_status="Unmatched"
         for i in items: db.session.delete(i)
+        # Ensure the FK-dependent match-item rows are deleted first.
+        db.session.flush()
         db.session.delete(match)
     _bank_recon_audit(period.id,"Match "+action.lower(),f"Match {match_id}; {len(items)} transaction lines; proposal reason={match.method}; reviewer note={reviewer_note or 'Not provided'}")
     db.session.commit()

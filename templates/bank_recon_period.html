@@ -1,5 +1,10 @@
 {% extends "base.html" %}{% block title %}{{ account.account_name }} · Bank Reconciliation{% endblock %}
 {% block content %}
+<div class="alert alert-info d-flex justify-content-between align-items-center flex-wrap gap-2">
+<strong>GL Transfer &amp; Reversal Detection</strong>
+<a class="btn btn-outline-primary btn-sm" href="{{ url_for('bank_recon_transfer_detection', period_id=period.id) }}">Analyse GL transfers, reversals &amp; possible duplicates</a>
+</div>
+
 <style>
 /* V3.12.24 bank reconciliation workspace visual refresh */
 .page-heading{padding:1.15rem 1.25rem;background:linear-gradient(115deg,#f1f7f2 0%,#fff 72%);border:1px solid #e3ebe4;border-radius:17px;margin-bottom:1rem;}
