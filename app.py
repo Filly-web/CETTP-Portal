@@ -6563,6 +6563,46 @@ def bank_recon_ai_accept(period_id,suggestion_id):
     return redirect(url_for("bank_recon_period",account_id=period.account_id,month=period.period)+"#recon-ai-assistant")
 
 
+@app.route("/bank-reconciliation/period/<int:period_id>/ai-suggestions/bulk-accept", methods=["POST"])
+def bank_recon_ai_bulk_accept(period_id):
+    _bank_recon_access()
+    period=BankReconPeriod.query.get_or_404(period_id)
+    if period.status in ("Approved","Locked"):
+        abort(403)
+    action=request.form.get("bulk_action","selected")
+    if action=="all":
+        suggestions=BankReconAISuggestion.query.filter_by(period_id=period.id,status="Pending Review").order_by(BankReconAISuggestion.id.asc()).all()
+    else:
+        raw_ids=request.form.getlist("suggestion_ids")
+        ids=[]
+        for raw in raw_ids:
+            try: ids.append(int(raw))
+            except (TypeError,ValueError): continue
+        suggestions=BankReconAISuggestion.query.filter(BankReconAISuggestion.period_id==period.id,BankReconAISuggestion.status=="Pending Review",BankReconAISuggestion.id.in_(ids)).order_by(BankReconAISuggestion.id.asc()).all() if ids else []
+    accepted=0; skipped=0; details=[]
+    for suggestion in suggestions:
+        bank=BankReconTransaction.query.get(suggestion.bank_transaction_id)
+        book=BankReconTransaction.query.get(suggestion.book_transaction_id)
+        if not bank or not book:
+            suggestion.status="Stale – Transaction Missing"; suggestion.decided_at=datetime.utcnow(); suggestion.decided_by=session.get("actor_name","Unknown"); skipped+=1; details.append(f"Suggestion {suggestion.id}: missing transaction"); continue
+        already_linked=BankReconMatchItem.query.filter(BankReconMatchItem.transaction_id.in_([bank.id,book.id])).first()
+        if bank.match_status!="Unmatched" or book.match_status!="Unmatched" or already_linked:
+            suggestion.status="Stale – Transaction Used"; suggestion.decided_at=datetime.utcnow(); suggestion.decided_by=session.get("actor_name","Unknown"); skipped+=1; details.append(f"Suggestion {suggestion.id}: transaction already matched"); continue
+        if bank.source_type!="BANK" or book.source_type not in ("GL","CASHBOOK") or (bank.currency or "TZS").upper()!=(book.currency or "TZS").upper() or abs(_bank_recon_signed_amount(bank)-_bank_recon_signed_amount(book))>_Decimal("0.01"):
+            skipped+=1; details.append(f"Suggestion {suggestion.id}: source, currency or amount validation failed"); continue
+        match_method=f"Human bulk-accepted CETTP AI suggestion #{suggestion.id}: {suggestion.rationale or ''}"[:255]
+        match=BankReconMatch(period_id=period.id,match_type="one-to-one",method=match_method,confidence=f"AI {float(suggestion.confidence):.1f}% Confirmed",amount=abs(_bank_recon_signed_amount(bank)),created_by=session.get("actor_name"))
+        db.session.add(match); db.session.flush()
+        db.session.add_all([BankReconMatchItem(match_id=match.id,transaction_id=bank.id),BankReconMatchItem(match_id=match.id,transaction_id=book.id)])
+        bank.match_status="Matched"; book.match_status="Matched"
+        suggestion.status="Accepted"; suggestion.decided_at=datetime.utcnow(); suggestion.decided_by=session.get("actor_name","Unknown")
+        _bank_recon_audit(period.id,"AI suggestion bulk accepted",f"Suggestion {suggestion.id}; match {match.id}; bank transaction {bank.id}; GL/Cashbook transaction {book.id}; confidence {suggestion.confidence}%; accepted by {session.get('actor_name','Unknown')}")
+        accepted+=1
+    db.session.commit()
+    flash(f"Bulk AI acceptance complete: {accepted} accepted, {skipped} skipped. Review any skipped items individually.","success" if accepted and not skipped else "warning" if skipped else "info")
+    return redirect(url_for("bank_recon_period",account_id=period.account_id,month=period.period)+"#recon-ai-assistant")
+
+
 @app.route("/bank-reconciliation/period/<int:period_id>/ai-suggestions/<int:suggestion_id>/reject", methods=["POST"])
 def bank_recon_ai_reject(period_id,suggestion_id):
     _bank_recon_access()
