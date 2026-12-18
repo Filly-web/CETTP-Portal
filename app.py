@@ -92,6 +92,48 @@ TAX_LIBRARY_CATEGORIES = [
 ]
 
 
+class TaxCreditNote(db.Model):
+    """Processed credit notes and the exact generated document retained for reference."""
+    __tablename__ = "tax_credit_notes"
+    id = db.Column(db.Integer, primary_key=True)
+    credit_note_no = db.Column(db.String(100), nullable=False, unique=True, index=True)
+    insured_name = db.Column(db.String(200), nullable=False, index=True)
+    mobile_number = db.Column(db.String(60), nullable=False)
+    country = db.Column(db.String(100), nullable=False, default="Tanzania")
+    customer_tin = db.Column(db.String(40), nullable=False)
+    vrn = db.Column(db.String(40))
+    reference = db.Column(db.String(120))
+    agent = db.Column(db.String(160), nullable=False)
+    cover_type = db.Column(db.String(120), nullable=False)
+    debit_note_no = db.Column(db.String(100), nullable=False)
+    premium_description = db.Column(db.String(500), nullable=False)
+    cancellation_reason = db.Column(db.Text, nullable=False)
+    net_amount = db.Column(db.Numeric(18, 2), nullable=False)
+    vat_amount = db.Column(db.Numeric(18, 2), nullable=False, default=0)
+    gross_amount = db.Column(db.Numeric(18, 2), nullable=False)
+    exchange_rate = db.Column(db.Numeric(18, 6), nullable=False, default=0)
+    prepared_by = db.Column(db.String(120), nullable=False)
+    credit_note_date = db.Column(db.Date, nullable=False)
+    cancelled_efd_verification_code = db.Column(db.String(180), index=True)
+    efd_code_updated_by = db.Column(db.String(120))
+    efd_code_updated_at = db.Column(db.DateTime)
+    document_filename = db.Column(db.String(180), nullable=False)
+    document_data = db.Column(db.LargeBinary, nullable=False)
+    status = db.Column(db.String(20), nullable=False, default="Processed", index=True)
+    created_by = db.Column(db.String(120), nullable=False)
+    created_at = db.Column(db.DateTime, nullable=False, default=datetime.utcnow, index=True)
+
+
+class TaxCreditNoteAudit(db.Model):
+    __tablename__ = "tax_credit_note_audit"
+    id = db.Column(db.Integer, primary_key=True)
+    credit_note_id = db.Column(db.Integer, db.ForeignKey("tax_credit_notes.id"), nullable=False, index=True)
+    actor = db.Column(db.String(120), nullable=False)
+    action = db.Column(db.String(80), nullable=False)
+    details = db.Column(db.Text)
+    created_at = db.Column(db.DateTime, nullable=False, default=datetime.utcnow, index=True)
+
+
 class SmartTodoTask(db.Model):
     __tablename__ = "smart_todo_tasks"
     id = db.Column(db.Integer, primary_key=True)
@@ -1905,6 +1947,343 @@ def _tax_required():
         flash("Tax Compliance access is required.", "danger")
         return False
     return True
+
+
+def _credit_note_ordinal(day):
+    if 10 <= day % 100 <= 20:
+        suffix = "th"
+    else:
+        suffix = {1: "st", 2: "nd", 3: "rd"}.get(day % 10, "th")
+    return f"{day}{suffix}"
+
+
+def _credit_note_date_long(value, comma=False):
+    return f"{_credit_note_ordinal(value.day)} {value.strftime('%B %Y')}" if not comma else f"{_credit_note_ordinal(value.day)} {value.strftime('%B, %Y')}"
+
+
+def _set_credit_note_paragraph(paragraph, value, clear_highlight=True):
+    """Replace paragraph content while retaining the first run's typography/layout."""
+    from docx.enum.text import WD_COLOR_INDEX
+    from docx.shared import RGBColor
+    runs = paragraph.runs
+    if runs:
+        runs[0].text = str(value)
+        runs[0].font.color.rgb = RGBColor(0, 0, 0)
+        if clear_highlight:
+            runs[0].font.highlight_color = None
+        for run in runs[1:]:
+            run.text = ""
+            if clear_highlight:
+                run.font.highlight_color = None
+    else:
+        paragraph.add_run(str(value))
+
+
+def _replace_credit_note_highlighted(paragraph, value, include_prefix=None):
+    """Fill the first yellow run and clear any additional yellow split-runs."""
+    from docx.enum.text import WD_COLOR_INDEX
+    yellow_runs = [r for r in paragraph.runs if r.font.highlight_color == WD_COLOR_INDEX.YELLOW]
+    if not yellow_runs:
+        return False
+    yellow_runs[0].text = str(value)
+    yellow_runs[0].font.highlight_color = None
+    for run in yellow_runs[1:]:
+        run.text = ""
+        run.font.highlight_color = None
+    return True
+
+
+def _build_credit_note_docx(data):
+    """Fill the retained, user-supplied Britam credit note master without rebuilding its layout."""
+    from docx import Document
+    from docx.enum.text import WD_COLOR_INDEX
+    from docx.enum.section import WD_SECTION
+    from pathlib import Path
+    template_path = Path(app.root_path) / "templates" / "credit_note_template.docx"
+    if not template_path.exists():
+        raise RuntimeError("The retained Credit Note master template is missing from the deployment package.")
+    doc = Document(str(template_path))
+    note_date = data["credit_note_date"]
+    date_top = _credit_note_date_long(note_date, comma=True)
+    date_bottom = _credit_note_date_long(note_date, comma=False)
+    money = lambda amount: f"{Decimal(str(amount)):,.2f}"
+
+    # Customer and policy information. Keep labels and the original document design intact.
+    for paragraph in doc.paragraphs:
+        text_value = paragraph.text.strip()
+        if text_value.startswith("NAME OF INSURED:"):
+            for run in paragraph.runs:
+                if run.font.highlight_color == WD_COLOR_INDEX.YELLOW:
+                    run.text = data["insured_name"]
+                    run.font.highlight_color = None
+        elif text_value.startswith("Mobile Number:"):
+            _set_credit_note_paragraph(paragraph, f"Mobile Number: {data['mobile_number']}")
+        elif text_value == "Tanzania":
+            country_runs = [r for r in paragraph.runs if r.font.highlight_color == WD_COLOR_INDEX.YELLOW]
+            country_run = next((r for r in country_runs if r.text.strip() == "Tanzania"), None)
+            if country_run:
+                country_run.text = data["country"]
+                country_run.font.highlight_color = None
+            for run in country_runs:
+                if run is not country_run:
+                    run.font.highlight_color = None
+        elif text_value.startswith("CUSTIN:"):
+            _replace_credit_note_highlighted(paragraph, data["customer_tin"])
+        elif text_value.startswith("VRN:"):
+            # VRN is not yellow-highlighted in the supplied master; fill only when supplied.
+            if data.get("vrn"):
+                _set_credit_note_paragraph(paragraph, f"VRN: {data['vrn']}")
+        elif text_value.startswith("Reference:"):
+            if data.get("reference"):
+                _set_credit_note_paragraph(paragraph, f"Reference: {data['reference']}")
+        elif text_value.startswith("AGENT:"):
+            _replace_credit_note_highlighted(paragraph, data["agent"])
+        elif text_value.startswith("TYPE OF COVER:"):
+            _replace_credit_note_highlighted(paragraph, data["cover_type"])
+        elif "Credit" in text_value and "CRD/" in text_value:
+            _replace_credit_note_highlighted(paragraph, data["credit_note_no"])
+        elif "Exchange Rate" in text_value:
+            # Keep the printed label and replace only the numeric value.
+            numeric_runs = [r for r in paragraph.runs if re.fullmatch(r"\s*(?:\d+(?:\.\d*)?|\.\d+)\s*", r.text or "")]
+            if numeric_runs:
+                numeric_runs[0].text = f"{Decimal(str(data['exchange_rate'])):.2f}"
+                for run in numeric_runs[1:]: run.text = ""
+
+    # The master uses merged table cells. De-duplicate cells by underlying XML element.
+    seen = set()
+    cells = []
+    for table in doc.tables:
+        for row in table.rows:
+            for cell in row.cells:
+                marker = id(cell._tc)
+                if marker not in seen:
+                    seen.add(marker)
+                    cells.append(cell)
+
+    # Locate and populate the details/cancellation description in the first table.
+    if not doc.tables:
+        raise RuntimeError("The Credit Note master template does not contain its expected details table.")
+    table = doc.tables[0]
+    detail_cell = table.rows[0].cells[0]
+    detail_paragraphs = detail_cell.paragraphs
+    for paragraph in detail_paragraphs:
+        if "Premium for" in paragraph.text:
+            _replace_credit_note_highlighted(paragraph, f"{data['premium_description']}, Debit Note No {data['debit_note_no']}")
+        elif "Cancellation Reason:" in paragraph.text:
+            yellow_runs = [r for r in paragraph.runs if r.font.highlight_color == WD_COLOR_INDEX.YELLOW]
+            # First yellow run is the fixed label; second is the user-entered reason.
+            if len(yellow_runs) >= 2:
+                yellow_runs[0].font.highlight_color = None
+                yellow_runs[1].text = data["cancellation_reason"]
+                yellow_runs[1].font.highlight_color = None
+                for run in yellow_runs[2:]:
+                    run.text = ""
+                    run.font.highlight_color = None
+            else:
+                _set_credit_note_paragraph(paragraph, f"Cancellation Reason: {data['cancellation_reason']}")
+
+    # The top Total Premium amount is the gross credit value.
+    top_amount_cell = table.rows[0].cells[5]
+    for paragraph in reversed(top_amount_cell.paragraphs):
+        if paragraph.text.strip():
+            _set_credit_note_paragraph(paragraph, money(data["gross_amount"]))
+            break
+
+    # Populate both summary blocks (the first and second figures are repeated in the source template).
+    for row_index in (1, 2):
+        for cell_index in (5, 6):
+            cell = table.rows[row_index].cells[cell_index]
+            values = [data["net_amount"], data["vat_amount"], data["gross_amount"]]
+            nonempty = [p for p in cell.paragraphs if p.text.strip()]
+            for idx, amount in enumerate(values):
+                if idx < len(nonempty):
+                    _set_credit_note_paragraph(nonempty[idx], money(amount))
+
+    # Prepared-by name and the repeated issue/approval dates.
+    prepared_cell = table.rows[3].cells[0]
+    if len(prepared_cell.paragraphs) > 1:
+        _replace_credit_note_highlighted(prepared_cell.paragraphs[1], data["prepared_by"])
+    for cell_index in (1, 2, 3):
+        cell = table.rows[3].cells[cell_index]
+        for paragraph in cell.paragraphs:
+            if "Date" in paragraph.text:
+                yellow = [r for r in paragraph.runs if r.font.highlight_color == WD_COLOR_INDEX.YELLOW]
+                if yellow:
+                    yellow[0].text = date_top
+                    yellow[0].font.highlight_color = None
+                    for run in yellow[1:]:
+                        run.text = ""
+                        run.font.highlight_color = None
+    for row_index in (5, 6):
+        cell = table.rows[row_index].cells[6]
+        for paragraph in cell.paragraphs:
+            yellow = [r for r in paragraph.runs if r.font.highlight_color == WD_COLOR_INDEX.YELLOW]
+            if yellow:
+                yellow[0].text = date_bottom
+                yellow[0].font.highlight_color = None
+                for run in yellow[1:]:
+                    run.text = ""
+                    run.font.highlight_color = None
+
+    # The supplied master contains a trailing empty new-page section. Keep its
+    # header/layout definition but make it continuous so generated notes remain one page.
+    if len(doc.sections) > 1:
+        doc.sections[-1].start_type = WD_SECTION.CONTINUOUS
+
+    # Remove any remaining yellow field highlighting from the completed document.
+    for paragraph in doc.paragraphs:
+        for run in paragraph.runs:
+            if run.font.highlight_color == WD_COLOR_INDEX.YELLOW:
+                run.font.highlight_color = None
+    for table_item in doc.tables:
+        for row in table_item.rows:
+            for cell in row.cells:
+                for paragraph in cell.paragraphs:
+                    for run in paragraph.runs:
+                        if run.font.highlight_color == WD_COLOR_INDEX.YELLOW:
+                            run.font.highlight_color = None
+    output = BytesIO()
+    doc.save(output)
+    return output.getvalue()
+
+
+@app.route("/tax-credit-notes")
+def tax_credit_notes():
+    if not _tax_required():
+        return redirect(url_for("home"))
+    q = request.args.get("q", "").strip()
+    query = TaxCreditNote.query
+    if q:
+        like = f"%{q}%"
+        query = query.filter(or_(TaxCreditNote.credit_note_no.ilike(like),
+                                 TaxCreditNote.insured_name.ilike(like),
+                                 TaxCreditNote.customer_tin.ilike(like),
+                                 TaxCreditNote.cancelled_efd_verification_code.ilike(like)))
+    records = query.order_by(TaxCreditNote.credit_note_date.desc(), TaxCreditNote.id.desc()).limit(250).all()
+    total_count = TaxCreditNote.query.count()
+    missing_efd_count = TaxCreditNote.query.filter(or_(TaxCreditNote.cancelled_efd_verification_code.is_(None),
+                                                        TaxCreditNote.cancelled_efd_verification_code == "")).count()
+    return render_template("tax_credit_notes.html", records=records, q=q,
+                           total_count=total_count, missing_efd_count=missing_efd_count)
+
+
+@app.route("/tax-credit-notes/new", methods=["GET", "POST"])
+def tax_credit_note_new():
+    if not _tax_required():
+        return redirect(url_for("home"))
+    if request.method == "POST":
+        try:
+            credit_note_no = request.form.get("credit_note_no", "").strip()
+            insured_name = request.form.get("insured_name", "").strip()
+            mobile_number = request.form.get("mobile_number", "").strip()
+            country = request.form.get("country", "Tanzania").strip() or "Tanzania"
+            customer_tin = request.form.get("customer_tin", "").strip()
+            vrn = request.form.get("vrn", "").strip()
+            reference = request.form.get("reference", "").strip()
+            agent = request.form.get("agent", "").strip()
+            cover_type = request.form.get("cover_type", "").strip()
+            debit_note_no = request.form.get("debit_note_no", "").strip()
+            premium_description = request.form.get("premium_description", "").strip()
+            cancellation_reason = request.form.get("cancellation_reason", "").strip()
+            prepared_by = request.form.get("prepared_by", "").strip() or _tax_actor_name()
+            cancelled_efd_code = request.form.get("cancelled_efd_verification_code", "").strip()
+            note_date = date.fromisoformat(request.form.get("credit_note_date", ""))
+            net_input = _amount(request.form.get("net_amount", ""))
+            vat_input = _amount(request.form.get("vat_amount", "0"))
+            exchange_rate = _amount(request.form.get("exchange_rate", "0"))
+            if not credit_note_no or not insured_name or not mobile_number or not customer_tin or not agent or not cover_type or not debit_note_no or not premium_description or not cancellation_reason or not prepared_by:
+                raise ValueError("Complete all required credit note fields before generating the document.")
+            field_limits = {
+                "Country": (country, 100), "VRN": (vrn, 40), "Reference": (reference, 120),
+                "Agent": (agent, 160), "Type of Cover": (cover_type, 120),
+                "Debit Note Number": (debit_note_no, 100), "Premium Description": (premium_description, 500),
+                "Prepared By": (prepared_by, 120), "Cancelled EFD Verification Code": (cancelled_efd_code, 180),
+            }
+            if len(credit_note_no) > 100 or len(insured_name) > 200 or len(mobile_number) > 60 or len(customer_tin) > 40:
+                raise ValueError("One or more fields exceed the permitted length.")
+            too_long = [label for label, (value, limit) in field_limits.items() if len(value) > limit]
+            if too_long:
+                raise ValueError("The following field(s) exceed the permitted length: " + ", ".join(too_long))
+            if net_input <= 0 or vat_input < 0 or exchange_rate < 0:
+                raise ValueError("Enter a positive net amount and non-negative VAT and exchange rate. Enter amounts as positive figures; CETTP prints them as negative credit values.")
+            if net_input == 0 and vat_input == 0:
+                raise ValueError("The credit note amount cannot be zero.")
+            if TaxCreditNote.query.filter_by(credit_note_no=credit_note_no).first():
+                raise ValueError("This Credit Note Number has already been processed. Use a unique credit note number.")
+            net_amount = -abs(net_input).quantize(Decimal("0.01"))
+            vat_amount = -abs(vat_input).quantize(Decimal("0.01"))
+            gross_amount = (net_amount + vat_amount).quantize(Decimal("0.01"))
+            data = {
+                "credit_note_no": credit_note_no, "insured_name": insured_name,
+                "mobile_number": mobile_number, "country": country, "customer_tin": customer_tin,
+                "vrn": vrn, "reference": reference, "agent": agent, "cover_type": cover_type,
+                "debit_note_no": debit_note_no, "premium_description": premium_description,
+                "cancellation_reason": cancellation_reason, "net_amount": net_amount,
+                "vat_amount": vat_amount, "gross_amount": gross_amount,
+                "exchange_rate": exchange_rate, "prepared_by": prepared_by,
+                "credit_note_date": note_date,
+            }
+            document_data = _build_credit_note_docx(data)
+            filename_base = re.sub(r"[^A-Za-z0-9._-]+", "_", credit_note_no).strip("._-") or "Credit_Note"
+            filename = f"Britam_Credit_Note_{filename_base}.docx"
+            item = TaxCreditNote(
+                credit_note_no=credit_note_no, insured_name=insured_name, mobile_number=mobile_number,
+                country=country, customer_tin=customer_tin, vrn=vrn or None, reference=reference or None,
+                agent=agent, cover_type=cover_type, debit_note_no=debit_note_no,
+                premium_description=premium_description, cancellation_reason=cancellation_reason,
+                net_amount=net_amount, vat_amount=vat_amount, gross_amount=gross_amount,
+                exchange_rate=exchange_rate, prepared_by=prepared_by, credit_note_date=note_date,
+                cancelled_efd_verification_code=cancelled_efd_code or None,
+                efd_code_updated_by=_tax_actor_name() if cancelled_efd_code else None,
+                efd_code_updated_at=datetime.utcnow() if cancelled_efd_code else None,
+                document_filename=filename, document_data=document_data,
+                created_by=_tax_actor_name(), status="Processed")
+            db.session.add(item)
+            db.session.flush()
+            db.session.add(TaxCreditNoteAudit(credit_note_id=item.id, actor=_tax_actor_name(),
+                action="Credit note generated", details=f"Generated {credit_note_no}; gross credit {gross_amount:,.2f}; cancelled EFD verification code {'captured' if cancelled_efd_code else 'pending'}"))
+            db.session.commit()
+            flash(f"Credit Note {credit_note_no} generated and retained in the Credit Note Register.", "success")
+            return redirect(url_for("tax_credit_note_download", credit_note_id=item.id))
+        except (ValueError, InvalidOperation) as exc:
+            db.session.rollback()
+            flash(str(exc), "danger")
+        except Exception:
+            db.session.rollback()
+            logger.exception("Credit note generation failed")
+            flash("The credit note could not be generated. No record was saved; check the template and entered information.", "danger")
+    return render_template("tax_credit_note_form.html", today=date.today().isoformat(), actor=_tax_actor_name(),
+                           form_data=(request.form if request.method == "POST" else {}))
+
+
+@app.route("/tax-credit-notes/<int:credit_note_id>/download")
+def tax_credit_note_download(credit_note_id):
+    if not _tax_required():
+        return redirect(url_for("home"))
+    item = TaxCreditNote.query.get_or_404(credit_note_id)
+    return send_file(BytesIO(item.document_data), mimetype="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                     as_attachment=True, download_name=item.document_filename or f"Credit_Note_{item.id}.docx")
+
+
+@app.route("/tax-credit-notes/<int:credit_note_id>/efd-verification", methods=["POST"])
+def tax_credit_note_save_efd_code(credit_note_id):
+    if not _tax_required():
+        return redirect(url_for("home"))
+    item = TaxCreditNote.query.get_or_404(credit_note_id)
+    code = request.form.get("cancelled_efd_verification_code", "").strip()
+    if len(code) > 180:
+        flash("The EFD verification code is too long.", "danger")
+        return redirect(url_for("tax_credit_notes", q=item.credit_note_no))
+    old_code = item.cancelled_efd_verification_code or ""
+    item.cancelled_efd_verification_code = code or None
+    item.efd_code_updated_by = _tax_actor_name() if code else None
+    item.efd_code_updated_at = datetime.utcnow() if code else None
+    db.session.add(TaxCreditNoteAudit(credit_note_id=item.id, actor=_tax_actor_name(),
+        action="Cancelled EFD verification code updated",
+        details=f"EFD verification code changed from {'[recorded]' if old_code else '[blank]'} to {'[recorded]' if code else '[blank]'}"))
+    db.session.commit()
+    flash("Cancelled EFD verification code saved against the credit note record.", "success")
+    return redirect(url_for("tax_credit_notes", q=item.credit_note_no))
 
 def _amount(value):
     raw = str(value or "0").replace(",", "").strip()

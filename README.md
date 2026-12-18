@@ -159,3 +159,9 @@ The Tax Compliance Workspace includes an Investment WHT Credits register for ban
 - Imports support `.xlsx` and `.csv` with standard-header detection for bank, GL and cashbook rows. Imports are period-specific and stored in new `bank_recon_*` tables.
 - Existing production tables and records are not dropped or truncated. New tables are created with SQLAlchemy `checkfirst` startup schema handling.
 - See `README_V3_9_0_DEPLOYMENT.md` and `migrations/V3_9_0_bank_reconciliation_additive.sql`.
+
+## V3.12.51 – Tax Compliance Credit Note Generator
+
+The Tax Compliance workspace now includes a Credit Notes register. It uses the retained `templates/credit_note_template.docx` master, fills the yellow-highlighted fields from the form, generates a downloadable Word document, and retains both the document and structured record in PostgreSQL. The register supports searching, downloading prior credit notes, and capturing/updating the cancelled EFD verification code against each record. Credit note generation and EFD-code changes are recorded in `tax_credit_note_audit`.
+
+The two new tables are additive (`tax_credit_notes` and `tax_credit_note_audit`). Existing production tables and records are not reset or modified. The application startup `db.create_all()` creates missing tables only; an idempotent PostgreSQL SQL script is also included under `migrations/` for controlled manual migration workflows.
