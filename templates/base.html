@@ -9,7 +9,7 @@
 <link href="https://cdn.jsdelivr.net/npm/bootstrap-icons@1.11.3/font/bootstrap-icons.min.css" rel="stylesheet">
 <link href="{{ url_for('static', filename='css/style.css') }}" rel="stylesheet">
 </head>
-<body class="cettp-app">
+<body class="cettp-app {% if request.endpoint == 'login' %}cettp-auth-page{% endif %}">
 <header class="topbar">
  <div class="topbar-inner">
   <a class="navbar-brand" href="{{ url_for('home') }}"><span class="brand-logo">B</span><span class="brand-wordmark">BRITAM<small>CETTP · TAX &amp; COMPLIANCE</small></span></a>
