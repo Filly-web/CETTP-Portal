@@ -165,3 +165,22 @@ The Tax Compliance Workspace includes an Investment WHT Credits register for ban
 The Tax Compliance workspace now includes a Credit Notes register. It uses the retained `templates/credit_note_template.docx` master, fills the yellow-highlighted fields from the form, generates a downloadable Word document, and retains both the document and structured record in PostgreSQL. The register supports searching, downloading prior credit notes, and capturing/updating the cancelled EFD verification code against each record. Credit note generation and EFD-code changes are recorded in `tax_credit_note_audit`.
 
 The two new tables are additive (`tax_credit_notes` and `tax_credit_note_audit`). Existing production tables and records are not reset or modified. The application startup `db.create_all()` creates missing tables only; an idempotent PostgreSQL SQL script is also included under `migrations/` for controlled manual migration workflows.
+
+
+## V3.12.54 – Gmail SMTP and scheduled notification recovery
+
+All CETTP email continues to use the central Gmail SMTP service (`smtp.gmail.com`, port `587`, STARTTLS). The sender address and Google App Password are supplied only through Render environment variables; no credentials are embedded in source code. `SMTP_USERNAME` and `SMTP_FROM` must be the current Gmail account used by CETTP, and `SMTP_PASSWORD` must be that account's Google App Password (not its normal sign-in password).
+
+### Required Render environment variables
+
+Set these on the existing CETTP web service and on the new Cron Job service: `SMTP_HOST=smtp.gmail.com`, `SMTP_PORT=587`, `SMTP_USERNAME`, `SMTP_PASSWORD`, `SMTP_FROM`, `SMTP_STARTTLS=true`, `CETTP_TAX_COMPLIANCE_EMAIL`, and `INVESTMENT_WHT_CRON_TOKEN`. `CETTP_INVESTMENT_WHT_EMAIL` is optional and falls back to `CETTP_TAX_COMPLIANCE_EMAIL`. Keep the existing production `DATABASE_URL` and `SECRET_KEY`; do not replace or reset the database. The cron job must use the exact same `DATABASE_URL` as the CETTP web service.
+
+### Enable daily reminders
+
+Create a Render **Cron Job** using the same repository/branch and Python build environment as the web service. Set the command to `python run_scheduled_notifications.py` and schedule it once daily at `0 3 * * *` UTC (06:00 Africa/Dar_es_Salaam). Copy the required Gmail, database, recipient and cron-token environment variables from the existing web service. The runner sends Tax Compliance Calendar reminders for obligations due within five days and invokes the secured Investment WHT reminder process for maturity and TRA WHT certificate follow-ups.
+
+Calendar reminder recipients are no longer hardcoded: they come from `CETTP_TAX_COMPLIANCE_EMAIL`. Reminder dates use `Africa/Dar_es_Salaam`. Failed email attempts are not marked as sent and can be retried by the next scheduled run; successfully sent reminders are de-duplicated. Investment WHT reminders use `CETTP_INVESTMENT_WHT_EMAIL` when set, otherwise the central Tax Compliance recipient list.
+
+### Verification
+
+After deploying, use **Email Settings & Logs** in CETTP to send a test email to an approved mailbox. Then inspect Render Cron Job logs after its first run. Confirm the log reports calendar and Investment WHT results, and check the central email log for delivery success/failure. SMTP acceptance means Gmail accepted the message for delivery; it does not guarantee that the recipient's mailbox did not quarantine it. Do not publish the App Password or cron token in tickets, screenshots or source control.

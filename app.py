@@ -5070,7 +5070,7 @@ def _investment_duplicate_key(bank_tin, principal, nature, start_date, maturity_
 
 
 def _investment_wht_send_email(item, event_key, event_date, subject, body):
-    recipients_raw = os.environ.get("CETTP_INVESTMENT_WHT_EMAIL", os.environ.get("CETTP_TAX_COMPLIANCE_EMAIL", ""))
+    recipients_raw = (os.environ.get("CETTP_INVESTMENT_WHT_EMAIL", "").strip() or os.environ.get("CETTP_TAX_COMPLIANCE_EMAIL", "").strip())
     recipients = [x.strip() for x in recipients_raw.replace(";", ",").split(",") if x.strip()]
     recipient_label = ", ".join(recipients) if recipients else "NOT_CONFIGURED"
     existing = InvestmentWHTEmailLog.query.filter_by(investment_id=item.id, event_key=event_key, event_date=event_date).first()
