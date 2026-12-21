@@ -6630,6 +6630,9 @@ def bank_recon_period(account_id):
     page_exceptions=exceptions_all
     manual_match_txs=all_txs+[t for t in carryforward_open if t.period_id != period.id]
     manual_match_amounts={t.id: float(_bank_recon_signed_amount(t)) for t in manual_match_txs}
+    # Manual matching lists are ordered by absolute transaction value, largest first.
+    # Absolute values keep debit/credit sign conventions from splitting large values.
+    manual_match_txs.sort(key=lambda t: (abs(manual_match_amounts.get(t.id, 0.0)), t.transaction_date or date.min, t.id), reverse=True)
     transaction_signed_amounts={t.id: float(_bank_recon_signed_amount(t)) for t in manual_match_txs}
     ai_suggestions=BankReconAISuggestion.query.filter_by(period_id=period.id).order_by(BankReconAISuggestion.created_at.desc()).limit(100).all()
     ai_transactions={t.id:t for t in BankReconTransaction.query.filter(BankReconTransaction.id.in_({x.bank_transaction_id for x in ai_suggestions}|{x.book_transaction_id for x in ai_suggestions})).all()} if ai_suggestions else {}
