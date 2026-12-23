@@ -59,6 +59,21 @@ class CETTPUser(db.Model):
     created_by = db.Column(db.String(254))
 
 
+@app.before_request
+def _invalidate_inactive_user_session():
+    """Immediately end sessions for users who have been deactivated or deleted."""
+    user_id = session.get("user_id")
+    if user_id is None:
+        return None
+    user = db.session.get(CETTPUser, user_id)
+    if user is None or not user.active:
+        session.clear()
+        if request.endpoint not in ("login", "static"):
+            flash("Your CETTP account is no longer active. Please contact an administrator.", "warning")
+            return redirect(url_for("login"))
+    return None
+
+
 # Integrated EFD-to-Invoice utility, available from the portal selection screen.
 from efd_portal import efd_bp, make_verification_url, make_qr_image, normalize_time
 app.register_blueprint(efd_bp, url_prefix="/efd-invoice")
@@ -1385,6 +1400,38 @@ def admin_user_toggle(user_id):
         db.session.commit()
         flash("User access status updated.", "success")
     return redirect(url_for("admin_users"))
+
+@app.route("/admin/users/<int:user_id>/delete", methods=["POST"])
+def admin_user_delete(user_id):
+    """Permanently remove a user while retaining business/audit records."""
+    _admin_required()
+    user = CETTPUser.query.get_or_404(user_id)
+    if user.id == session.get("user_id"):
+        flash("You cannot permanently delete your own account while signed in.", "warning")
+        return redirect(url_for("admin_users"))
+    if user.role == "admin" and user.active and CETTPUser.query.filter_by(role="admin", active=True).count() <= 1:
+        flash("Cannot delete the last active administrator. Assign another active administrator first.", "warning")
+        return redirect(url_for("admin_users"))
+
+    # Smart To Do tasks are private to the account and have a non-null user FK.
+    # Remove only these user-owned tasks so the user row can be deleted safely.
+    # Other business records and audit trails store actor names as text and remain intact.
+    user_name = user.full_name
+    user_email = user.email
+    try:
+        SmartTodoTask.query.filter_by(user_id=user.id).delete(synchronize_session=False)
+        db.session.delete(user)
+        db.session.commit()
+    except Exception:
+        db.session.rollback()
+        logger.exception("Permanent CETTP user deletion failed for user id %s", user_id)
+        flash("The user could not be deleted because a related record or database constraint prevented it. No changes were saved.", "danger")
+        return redirect(url_for("admin_users"))
+
+    logger.warning("CETTP user permanently deleted by %s: %s (%s)", session.get("actor_name", "Administrator"), user_name, user_email)
+    flash(f"User {user_name} ({user_email}) was permanently deleted. Related personal Smart To Do tasks were also removed; existing business and audit records were retained.", "success")
+    return redirect(url_for("admin_users"))
+
 
 @app.route("/admin/users/<int:user_id>/reset-password", methods=["POST"])
 def admin_user_reset_password(user_id):
