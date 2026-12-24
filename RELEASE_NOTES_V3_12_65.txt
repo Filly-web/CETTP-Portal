@@ -1,0 +1,46 @@
+CETTP V3.12.65 — Credit Note lookup bypass and deployment verification
+
+PURPOSE
+This release replaces the credit-note allocator's SQLAlchemy mapped-column
+query with a literal single-column SQL query against public.tax_credit_notes.
+It never loads a TaxCreditNote ORM entity to check numbering. The generation
+route in this source also contains no full-record duplicate lookup before
+INSERT. PostgreSQL's UNIQUE constraint on credit_note_no remains the final
+duplicate safeguard, and the transaction-scoped advisory lock serializes
+number allocation for the same month/year.
+
+IMPORTANT DIAGNOSTIC FINDING
+The reported Render SQL selected tax_credit_notes.id and many other mapped
+columns while filtering by credit_note_no. That SQL shape does not match the
+credit-note allocator/generation code in V3.12.64, which already avoided a
+full-record duplicate lookup. If the same full-row SELECT appears after this
+release is deployed, Render is not running this source on the request path,
+or another code path/process is issuing that query. Check the deployed commit,
+service, branch, start command, and instance logs before changing the database.
+
+NUMBERING
+If the credit-note register is empty, the next number for an original invoice
+date in December 2026 is BITL/CRD/12/2026/1. Numbering remains based on the
+original invoice date's month/year. The allocator scans only credit_note_no.
+
+DATABASE SAFETY
+This release does not execute a reset and does not delete data. Do not rerun
+V3_12_64_credit_note_clean_reset.sql if it has already been successfully run
+and any new credit notes have since been created. That migration is destructive.
+The unique constraint must remain enabled; do not remove duplicate protection.
+
+DEPLOYMENT VERIFICATION
+1. Deploy this complete package to the existing CETTP Render service.
+2. Confirm the deployed build/version is 3.12.65 (health endpoint and templates
+   version marker are updated in this release).
+3. Check the next-number endpoint for 2026-12-24. It should return /1 only if
+   public.tax_credit_notes contains no December 2026 credit-note numbers.
+4. Generate one controlled test credit note and confirm the record, audit row,
+   and DOCX download are all successful.
+5. If failure persists, capture the full traceback. If the log still shows a
+   SELECT of every TaxCreditNote column, the running service is not using the
+   allocator/generation code in this release or another ORM code path is active.
+
+SCOPE
+Only credit-note number allocation and release version markers are changed.
+No other CETTP workflows, tables, permissions, or database data are changed.

@@ -2214,10 +2214,29 @@ def _next_credit_note_number(invoice_date, lock=False):
     if lock and db.engine.dialect.name == "postgresql":
         lock_key = f"cettp-credit-note-number:{period}"
         db.session.execute(text("SELECT pg_advisory_xact_lock(hashtext(:lock_key))"), {"lock_key": lock_key})
-    existing = (db.session.query(TaxCreditNote.credit_note_no)
-                .filter(TaxCreditNote.credit_note_no.like(prefix + "%")).all())
+    # Use a plain, single-column SQL query instead of SQLAlchemy ORM entities.
+    # ORM entity queries can expand to SELECT every mapped column; a legacy or
+    # partially migrated table can therefore fail even when credit_note_no is
+    # present and readable. This query deliberately touches only that column.
+    try:
+        rows = db.session.execute(
+            text("""
+                SELECT credit_note_no
+                FROM public.tax_credit_notes
+                WHERE credit_note_no LIKE :pattern
+            """),
+            {"pattern": prefix + "%"},
+        ).fetchall()
+    except Exception:
+        logger.exception(
+            "Credit-note number allocation query failed for period %s; "
+            "the live table/column or database connection must be checked.",
+            period,
+        )
+        raise
     highest = 0
-    for (number,) in existing:
+    for row in rows:
+        number = row[0]
         suffix = (number or "").rsplit("/", 1)[-1]
         if suffix.isdigit():
             highest = max(highest, int(suffix))
@@ -6070,7 +6089,7 @@ def tax_vat_control_export():
 
 @app.route("/health")
 def health():
-    return jsonify(status="ok", application="CETTP Tax Compliance & Cancellation Tracking Portal", version="3.12.0-intelligent-carryforward-reconciliation")
+    return jsonify(status="ok", application="CETTP Tax Compliance & Cancellation Tracking Portal", version="3.12.65-credit-note-raw-sql-numbering")
 
 
 
