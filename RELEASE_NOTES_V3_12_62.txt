@@ -1,0 +1,16 @@
+CETTP V3.12.62 - Credit Note Register Query Repair
+
+Purpose:
+- Repair the Credit Note Register table columns expected by the deployed ORM query.
+- Add an additive, repeatable PostgreSQL migration covering every TaxCreditNote mapped column.
+- Preserve existing records and credit note numbers.
+- Avoid failing the migration solely because historical duplicate credit note numbers exist; in that case the migration reports a NOTICE and does not add the unique index.
+- Repair/add the audit table fields and indexes.
+
+Deployment:
+1. Back up the existing CETTP PostgreSQL database.
+2. Run migrations/V3_12_62_credit_note_register_query_repair.sql against the exact PostgreSQL database used by the CETTP Render service.
+3. Deploy this package to the existing CETTP Render service, retaining the existing DATABASE_URL and environment variables.
+4. Restart and test the Credit Note Register and both standalone and EFD-linked credit note creation.
+
+This release has not been run against the user's production database and does not claim production resolution until the migration has been successfully executed there.

@@ -68,3 +68,6 @@ The optional EFD-origin workflow is available only for completed requests with a
 6. Test the Credit Note Register, standalone generation, and optional generation from a completed EFD. Confirm the generated DOCX downloads and the record appears in the register.
 
 The migration is additive and repeatable. It does not drop, truncate or intentionally overwrite existing credit note data. If it stops with an error, do not continue deployment; retain the complete SQL error and investigate it first.
+
+## V3.12.62 Credit Note Register repair
+Back up the existing production PostgreSQL database first. Execute `migrations/V3_12_62_credit_note_register_query_repair.sql` against the same database referenced by the CETTP Render service, then deploy this package and restart the service. The migration is additive and data-preserving. It does not drop, truncate, delete, or renumber credit note records. If historical duplicate credit note numbers exist, it preserves them and emits a PostgreSQL NOTICE instead of failing while creating the optional unique index.
