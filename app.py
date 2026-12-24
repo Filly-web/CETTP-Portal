@@ -18,7 +18,6 @@ import csv, io, smtplib, ssl, logging, hashlib, hmac, re, json, urllib.request, 
 from email.message import EmailMessage
 from decimal import Decimal, InvalidOperation
 from sqlalchemy import UniqueConstraint
-from sqlalchemy.exc import IntegrityError
 from openpyxl import load_workbook, Workbook
 from openpyxl.styles import Font, PatternFill, Alignment
 from openpyxl.utils import get_column_letter
@@ -130,12 +129,6 @@ class TaxCreditNote(db.Model):
     exchange_rate = db.Column(db.Numeric(18, 6), nullable=False, default=0)
     prepared_by = db.Column(db.String(120), nullable=False)
     credit_note_date = db.Column(db.Date, nullable=False)
-    # Date of the original invoice; numbering is based on this month/year.
-    original_invoice_date = db.Column(db.Date, nullable=True, index=True)
-    # Optional link and immutable snapshot when the credit note originates from a completed CETTP EFD request.
-    source_efd_request_id = db.Column(db.Integer, db.ForeignKey("efd_invoice_requests.id"), nullable=True, index=True)
-    source_efd_reference = db.Column(db.String(32), index=True)
-    source_invoice_snapshot = db.Column(db.Text)
     cancelled_efd_verification_code = db.Column(db.String(180), index=True)
     efd_code_updated_by = db.Column(db.String(120))
     efd_code_updated_at = db.Column(db.DateTime)
@@ -2201,60 +2194,6 @@ def _build_credit_note_docx(data):
     return output.getvalue()
 
 
-def _next_credit_note_number(invoice_date, lock=False):
-    """Return next BITL/CRD/MM/YYYY/N number for the original invoice period.
-
-    The PostgreSQL transaction-scoped advisory lock serializes allocations for
-    the same invoice month/year, preventing duplicate numbers under concurrency.
-    Existing records are scanned so legacy/manual numbers in the same format
-    are respected. The final value is recalculated inside the POST transaction.
-    """
-    period = invoice_date.strftime("%m/%Y")
-    prefix = f"BITL/CRD/{period}/"
-    if lock and db.engine.dialect.name == "postgresql":
-        lock_key = f"cettp-credit-note-number:{period}"
-        db.session.execute(text("SELECT pg_advisory_xact_lock(hashtext(:lock_key))"), {"lock_key": lock_key})
-    # Use a plain, single-column SQL query instead of SQLAlchemy ORM entities.
-    # ORM entity queries can expand to SELECT every mapped column; a legacy or
-    # partially migrated table can therefore fail even when credit_note_no is
-    # present and readable. This query deliberately touches only that column.
-    try:
-        rows = db.session.execute(
-            text("""
-                SELECT credit_note_no
-                FROM public.tax_credit_notes
-                WHERE credit_note_no LIKE :pattern
-            """),
-            {"pattern": prefix + "%"},
-        ).fetchall()
-    except Exception:
-        logger.exception(
-            "Credit-note number allocation query failed for period %s; "
-            "the live table/column or database connection must be checked.",
-            period,
-        )
-        raise
-    highest = 0
-    for row in rows:
-        number = row[0]
-        suffix = (number or "").rsplit("/", 1)[-1]
-        if suffix.isdigit():
-            highest = max(highest, int(suffix))
-    return f"{prefix}{highest + 1}"
-
-
-@app.route("/tax-credit-notes/next-number")
-def tax_credit_note_next_number():
-    if not _tax_required():
-        return jsonify({"error": "Unauthorized"}), 403
-    raw_date = request.args.get("original_invoice_date", "")
-    try:
-        invoice_date = date.fromisoformat(raw_date)
-    except (TypeError, ValueError):
-        return jsonify({"error": "Select the original invoice issue date."}), 400
-    return jsonify({"credit_note_no": _next_credit_note_number(invoice_date)})
-
-
 @app.route("/tax-credit-notes")
 def tax_credit_notes():
     if not _tax_required():
@@ -2267,81 +2206,12 @@ def tax_credit_notes():
                                  TaxCreditNote.insured_name.ilike(like),
                                  TaxCreditNote.customer_tin.ilike(like),
                                  TaxCreditNote.cancelled_efd_verification_code.ilike(like)))
-    try:
-        records = query.order_by(TaxCreditNote.credit_note_date.desc(), TaxCreditNote.id.desc()).limit(250).all()
-        total_count = TaxCreditNote.query.count()
-        missing_efd_count = TaxCreditNote.query.filter(or_(TaxCreditNote.cancelled_efd_verification_code.is_(None),
-                                                            TaxCreditNote.cancelled_efd_verification_code == "")).count()
-    except Exception:
-        db.session.rollback()
-        logger.exception("Credit Note Register query failed; check V3_12_60_credit_note_schema_repair.sql")
-        flash("The Credit Note Register database schema is incomplete. Ask the administrator to apply the V3.12.60 database repair migration; existing records have not been changed.", "danger")
-        records, total_count, missing_efd_count = [], 0, 0
-    completed_efd_requests = (EFDInvoiceRequest.query.filter_by(status="Completed")
-                              .order_by(EFDInvoiceRequest.updated_at.desc()).limit(500).all())
+    records = query.order_by(TaxCreditNote.credit_note_date.desc(), TaxCreditNote.id.desc()).limit(250).all()
+    total_count = TaxCreditNote.query.count()
+    missing_efd_count = TaxCreditNote.query.filter(or_(TaxCreditNote.cancelled_efd_verification_code.is_(None),
+                                                        TaxCreditNote.cancelled_efd_verification_code == "")).count()
     return render_template("tax_credit_notes.html", records=records, q=q,
-                           total_count=total_count, missing_efd_count=missing_efd_count,
-                           completed_efd_requests=completed_efd_requests)
-
-
-def _credit_note_efd_prefill(item):
-    """Build trusted prefill data from a completed EFD request and its stored digital invoice payload."""
-    import json
-    if item.status != "Completed" or not item.processed_file_data or not item.verification_code:
-        raise ValueError("Only EFD invoices already processed and issued in CETTP can be used.")
-    digital = DigitalTaxInvoice.query.filter_by(request_id=item.id).first()
-    payload = {}
-    if digital and digital.invoice_data:
-        try:
-            payload = json.loads(digital.invoice_data)
-        except (TypeError, ValueError):
-            payload = {}
-    issue_date = item.invoice_date or (item.updated_at.date() if item.updated_at else item.created_at.date())
-    def first(*keys, default=""):
-        for key in keys:
-            value = payload.get(key)
-            if value not in (None, ""):
-                return str(value)
-        return default
-    # Only treat a value as net premium when the structured digital invoice explicitly labels it net.
-    # For uploaded/manual EFD requests the generic request amount may be gross; show it as source context
-    # instead of silently misclassifying it as net premium.
-    net = first("net_amount")
-    vat = first("vat_amount", default="0")
-    source_total = first("gross_amount", default=str(item.amount or ""))
-    return {
-        "request_id": item.id, "reference": item.reference,
-        "invoice_number": item.invoice_number or first("debit_note", "debit_note_no", "invoice_number"),
-        "invoice_date": issue_date.isoformat(),
-        "insured_name": first("insured_name", default=item.supplier_name or ""),
-        "mobile_number": first("mobile_number", "phone", "telephone"),
-        "country": first("country", default="Tanzania"),
-        "customer_tin": first("customer_id", "customer_tin", default=item.supplier_tin or ""),
-        "vrn": first("vrn"), "reference_text": first("reference", default=item.reference or ""),
-        "agent": first("agent"), "cover_type": first("cover_type"),
-        "debit_note_no": first("debit_note", "debit_note_no", "invoice_number", default=item.invoice_number or ""),
-        "premium_description": first("description", "premium_description", default=item.purpose or ""),
-        "net_amount": net, "vat_amount": vat, "source_total_amount": source_total,
-        "exchange_rate": first("exchange_rate", default="0"),
-        # This is the original invoice's code, not the later cancellation/credit-note EFD code.
-        # Keep it in the immutable source snapshot only; never prefill the cancellation-code field.
-        "source_efd_verification_code": item.verification_code or "",
-        "snapshot": {"request_id": item.id, "reference": item.reference, "invoice_number": item.invoice_number,
-                     "invoice_date": issue_date.isoformat(), "supplier_name": item.supplier_name,
-                     "supplier_tin": item.supplier_tin, "amount": str(item.amount or ""),
-                     "verification_code": item.verification_code, "digital_invoice": payload},
-    }
-
-
-@app.route("/tax-credit-notes/efd/<int:request_id>/prefill")
-def tax_credit_note_efd_prefill(request_id):
-    if not _tax_required():
-        return jsonify({"error": "Unauthorized"}), 403
-    item = EFDInvoiceRequest.query.get_or_404(request_id)
-    try:
-        return jsonify(_credit_note_efd_prefill(item))
-    except ValueError as exc:
-        return jsonify({"error": str(exc)}), 400
+                           total_count=total_count, missing_efd_count=missing_efd_count)
 
 
 @app.route("/tax-credit-notes/new", methods=["GET", "POST"])
@@ -2350,45 +2220,24 @@ def tax_credit_note_new():
         return redirect(url_for("home"))
     if request.method == "POST":
         try:
-            source_efd_id_raw = request.form.get("source_efd_request_id", "").strip()
-            source_efd = None
-            source_prefill = {}
-            if source_efd_id_raw:
-                source_efd = EFDInvoiceRequest.query.get(int(source_efd_id_raw))
-                if not source_efd:
-                    raise ValueError("The selected EFD request could not be found.")
-                source_prefill = _credit_note_efd_prefill(source_efd)
-            def posted_or_source(field, source_key=None, default=""):
-                # Existing EFD invoice particulars are authoritative; only missing source fields
-                # are completed manually. Credit-note amounts remain editable for partial credits.
-                source_value = source_prefill.get(source_key or field, "")
-                if source_value not in (None, ""):
-                    return str(source_value)
-                value = request.form.get(field, "").strip()
-                return value if value else str(default or "")
-            insured_name = posted_or_source("insured_name")
-            mobile_number = posted_or_source("mobile_number")
-            country = posted_or_source("country", default="Tanzania") or "Tanzania"
-            customer_tin = posted_or_source("customer_tin")
-            vrn = posted_or_source("vrn")
-            reference = posted_or_source("reference", "reference_text")
-            agent = posted_or_source("agent")
-            cover_type = posted_or_source("cover_type")
-            debit_note_no = posted_or_source("debit_note_no")
-            premium_description = posted_or_source("premium_description")
+            credit_note_no = request.form.get("credit_note_no", "").strip()
+            insured_name = request.form.get("insured_name", "").strip()
+            mobile_number = request.form.get("mobile_number", "").strip()
+            country = request.form.get("country", "Tanzania").strip() or "Tanzania"
+            customer_tin = request.form.get("customer_tin", "").strip()
+            vrn = request.form.get("vrn", "").strip()
+            reference = request.form.get("reference", "").strip()
+            agent = request.form.get("agent", "").strip()
+            cover_type = request.form.get("cover_type", "").strip()
+            debit_note_no = request.form.get("debit_note_no", "").strip()
+            premium_description = request.form.get("premium_description", "").strip()
             cancellation_reason = request.form.get("cancellation_reason", "").strip()
             prepared_by = request.form.get("prepared_by", "").strip() or _tax_actor_name()
-            # The selected source EFD verification code belongs to the original invoice.
-            # The cancellation/credit-note EFD code must be entered separately when available.
             cancelled_efd_code = request.form.get("cancelled_efd_verification_code", "").strip()
             note_date = date.fromisoformat(request.form.get("credit_note_date", ""))
-            original_date_raw = (source_prefill.get("invoice_date") if source_efd else request.form.get("original_invoice_date", "").strip())
-            original_invoice_date = date.fromisoformat(original_date_raw or "")
-            # Allocate authoritatively on submission; ignore any browser-supplied number.
-            credit_note_no = _next_credit_note_number(original_invoice_date, lock=True)
-            net_input = _amount(request.form.get("net_amount", "").strip() or source_prefill.get("net_amount", ""))
-            vat_input = _amount(request.form.get("vat_amount", "").strip() or source_prefill.get("vat_amount", "0"))
-            exchange_rate = _amount(request.form.get("exchange_rate", "").strip() or source_prefill.get("exchange_rate", "0"))
+            net_input = _amount(request.form.get("net_amount", ""))
+            vat_input = _amount(request.form.get("vat_amount", "0"))
+            exchange_rate = _amount(request.form.get("exchange_rate", "0"))
             if not credit_note_no or not insured_name or not mobile_number or not customer_tin or not agent or not cover_type or not debit_note_no or not premium_description or not cancellation_reason or not prepared_by:
                 raise ValueError("Complete all required credit note fields before generating the document.")
             field_limits = {
@@ -2402,15 +2251,12 @@ def tax_credit_note_new():
             too_long = [label for label, (value, limit) in field_limits.items() if len(value) > limit]
             if too_long:
                 raise ValueError("The following field(s) exceed the permitted length: " + ", ".join(too_long))
-            if net_input < 0 or vat_input < 0 or exchange_rate < 0:
-                raise ValueError("Enter non-negative net and VAT amounts and a non-negative exchange rate. Enter amounts as positive figures; CETTP prints them as negative credit values.")
-            if net_input + vat_input <= 0:
-                raise ValueError("The total credit note amount cannot be zero. Enter a net amount, VAT amount, or both.")
-            # The period allocator already checks the register while holding a
-            # PostgreSQL transaction-scoped advisory lock. Avoid a full ORM row
-            # lookup here: on a partially migrated table it selects every model
-            # column and can fail before the INSERT. The unique database
-            # constraint remains the final duplicate safeguard.
+            if net_input <= 0 or vat_input < 0 or exchange_rate < 0:
+                raise ValueError("Enter a positive net amount and non-negative VAT and exchange rate. Enter amounts as positive figures; CETTP prints them as negative credit values.")
+            if net_input == 0 and vat_input == 0:
+                raise ValueError("The credit note amount cannot be zero.")
+            if TaxCreditNote.query.filter_by(credit_note_no=credit_note_no).first():
+                raise ValueError("This Credit Note Number has already been processed. Use a unique credit note number.")
             net_amount = -abs(net_input).quantize(Decimal("0.01"))
             vat_amount = -abs(vat_input).quantize(Decimal("0.01"))
             gross_amount = (net_amount + vat_amount).quantize(Decimal("0.01"))
@@ -2423,7 +2269,6 @@ def tax_credit_note_new():
                 "vat_amount": vat_amount, "gross_amount": gross_amount,
                 "exchange_rate": exchange_rate, "prepared_by": prepared_by,
                 "credit_note_date": note_date,
-                "original_invoice_date": original_invoice_date,
             }
             document_data = _build_credit_note_docx(data)
             filename_base = re.sub(r"[^A-Za-z0-9._-]+", "_", credit_note_no).strip("._-") or "Credit_Note"
@@ -2435,10 +2280,6 @@ def tax_credit_note_new():
                 premium_description=premium_description, cancellation_reason=cancellation_reason,
                 net_amount=net_amount, vat_amount=vat_amount, gross_amount=gross_amount,
                 exchange_rate=exchange_rate, prepared_by=prepared_by, credit_note_date=note_date,
-                original_invoice_date=original_invoice_date,
-                source_efd_request_id=source_efd.id if source_efd else None,
-                source_efd_reference=source_efd.reference if source_efd else None,
-                source_invoice_snapshot=json.dumps(source_prefill.get("snapshot", {}), default=str) if source_efd else None,
                 cancelled_efd_verification_code=cancelled_efd_code or None,
                 efd_code_updated_by=_tax_actor_name() if cancelled_efd_code else None,
                 efd_code_updated_at=datetime.utcnow() if cancelled_efd_code else None,
@@ -2447,26 +2288,18 @@ def tax_credit_note_new():
             db.session.add(item)
             db.session.flush()
             db.session.add(TaxCreditNoteAudit(credit_note_id=item.id, actor=_tax_actor_name(),
-                action="Credit note generated", details=f"Generated {credit_note_no}; original invoice date {original_invoice_date.isoformat()}; gross credit {gross_amount:,.2f}; source EFD {source_efd.reference if source_efd else 'Standalone'}; cancelled EFD verification code {'captured' if cancelled_efd_code else 'pending'}"))
+                action="Credit note generated", details=f"Generated {credit_note_no}; gross credit {gross_amount:,.2f}; cancelled EFD verification code {'captured' if cancelled_efd_code else 'pending'}"))
             db.session.commit()
             flash(f"Credit Note {credit_note_no} generated and retained in the Credit Note Register.", "success")
             return redirect(url_for("tax_credit_note_download", credit_note_id=item.id))
         except (ValueError, InvalidOperation) as exc:
             db.session.rollback()
             flash(str(exc), "danger")
-        except IntegrityError:
-            db.session.rollback()
-            logger.exception("Credit note integrity constraint failed")
-            flash("The credit note could not be saved because a database constraint was not satisfied. No record was saved. Please contact the CETTP administrator and provide the Render log details.", "danger")
         except Exception:
             db.session.rollback()
-            error_ref = uuid.uuid4().hex[:10].upper()
-            logger.exception("Credit note generation failed [reference=%s]", error_ref)
-            flash(f"Credit note generation failed (reference {error_ref}). No record was saved. Please provide this reference to the CETTP administrator so the exact error can be traced in the Render logs.", "danger")
-    completed_efd_requests = (EFDInvoiceRequest.query.filter_by(status="Completed")
-                              .order_by(EFDInvoiceRequest.updated_at.desc()).limit(500).all())
+            logger.exception("Credit note generation failed")
+            flash("The credit note could not be generated. No record was saved; check the template and entered information.", "danger")
     return render_template("tax_credit_note_form.html", today=date.today().isoformat(), actor=_tax_actor_name(),
-                           completed_efd_requests=completed_efd_requests,
                            form_data=(request.form if request.method == "POST" else {}))
 
 
@@ -6089,7 +5922,7 @@ def tax_vat_control_export():
 
 @app.route("/health")
 def health():
-    return jsonify(status="ok", application="CETTP Tax Compliance & Cancellation Tracking Portal", version="3.12.65-credit-note-raw-sql-numbering")
+    return jsonify(status="ok", application="CETTP Tax Compliance & Cancellation Tracking Portal", version="3.12.0-intelligent-carryforward-reconciliation")
 
 
 

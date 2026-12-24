@@ -2,18 +2,10 @@
 {% block title %}Create Credit Note | CETTP{% endblock %}
 {% block content %}
 <div class="page-intro d-flex justify-content-between align-items-center flex-wrap gap-3 mb-4"><div><div class="eyebrow">TAX COMPLIANCE WORKSPACE</div><h1 class="page-title">Create Credit Note</h1><p class="text-muted mb-0">Complete the highlighted-field information from the retained Britam Credit Note template. CETTP will generate and retain the completed Word document.</p></div><a class="btn btn-outline-secondary" href="{{ url_for('tax_credit_notes') }}"><i class="bi bi-arrow-left me-1"></i>Back to Register</a></div>
-<form method="post" class="needs-validation" novalidate id="creditNoteForm">
+<form method="post" class="needs-validation" novalidate>
  <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
- <input type="hidden" name="source_efd_request_id" id="source_efd_request_id" value="{{ form_data.get('source_efd_request_id', '') }}">
- <div class="card shadow-sm border-primary mb-4"><div class="card-header bg-white fw-bold">Optional: Create from an EFD already issued in CETTP</div><div class="card-body">
-  <label class="form-label" for="source_efd_selector">Select a completed EFD invoice (optional)</label>
-  <select class="form-select" id="source_efd_selector"><option value="">Create a standalone credit note instead</option>{% for e in completed_efd_requests %}<option value="{{ e.id }}" {% if form_data.get('source_efd_request_id')|string == e.id|string %}selected{% endif %}>{{ e.reference }} · {{ e.supplier_name }}{% if e.invoice_number %} · Invoice {{ e.invoice_number }}{% endif %} · {{ e.updated_at.strftime('%d %b %Y') }}</option>{% endfor %}</select>
-  <div class="form-text">Only completed EFD requests with an issued invoice are listed. Selecting one retrieves available customer, invoice, tax and verification details. You only need to complete missing information and specify the credit-note details. This option does not affect standalone credit notes.</div>
-  <div class="small mt-2" id="efd_prefill_status" role="status" aria-live="polite"></div>
- </div></div>
  <div class="card shadow-sm mb-4"><div class="card-header bg-white fw-bold">1. Credit Note and Insured Details</div><div class="card-body"><div class="row g-3">
-  <div class="col-md-4"><label class="form-label">Original Invoice Issue Date <span class="text-danger">*</span></label><input class="form-control" type="date" id="original_invoice_date" name="original_invoice_date" value="{{ form_data.get('original_invoice_date', '') }}" required><div class="form-text">The month and year of this date determine the credit note number.</div></div>
-  <div class="col-md-4"><label class="form-label">Auto-generated Credit Note Number</label><input class="form-control fw-bold" id="credit_note_no_preview" value="{{ form_data.get('credit_note_no', '') }}" readonly placeholder="Select original invoice date"><div class="form-text">Format: BITL/CRD/MM/YYYY/sequence. Assigned again securely when saved.</div></div>
+  <div class="col-md-4"><label class="form-label">Credit Note Number <span class="text-danger">*</span></label><input class="form-control" name="credit_note_no" maxlength="100" value="{{ form_data.get('credit_note_no', '') }}" placeholder="e.g. CRD/12/2026" required></div>
   <div class="col-md-4"><label class="form-label">Credit Note Date <span class="text-danger">*</span></label><input class="form-control" type="date" name="credit_note_date" value="{{ form_data.get('credit_note_date', today) }}" required></div>
   <div class="col-md-4"><label class="form-label">Name of Insured <span class="text-danger">*</span></label><input class="form-control" name="insured_name" maxlength="200" value="{{ form_data.get('insured_name', '') }}" required></div>
   <div class="col-md-4"><label class="form-label">Mobile Number <span class="text-danger">*</span></label><input class="form-control" name="mobile_number" maxlength="60" value="{{ form_data.get('mobile_number', '') }}" placeholder="+255..." required></div>
@@ -28,10 +20,10 @@
   <div class="col-md-6"><label class="form-label">Premium Description <span class="text-danger">*</span></label><input class="form-control" name="premium_description" maxlength="500" value="{{ form_data.get('premium_description', '') }}" placeholder="e.g. Premium for Commercial Vehicles" required></div>
   <div class="col-md-6"><label class="form-label">Debit Note Number <span class="text-danger">*</span></label><input class="form-control" name="debit_note_no" maxlength="100" value="{{ form_data.get('debit_note_no', '') }}" required></div>
   <div class="col-12"><label class="form-label">Cancellation Reason <span class="text-danger">*</span></label><textarea class="form-control" name="cancellation_reason" rows="3" required placeholder="Explain why the original premium / debit note is being credited.">{{ form_data.get('cancellation_reason', '') }}</textarea></div>
-  <div class="col-md-4"><label class="form-label">Net Amount (TZS) <span class="text-danger">*</span></label><input class="form-control amount-input" type="number" name="net_amount" id="net_amount" value="{{ form_data.get('net_amount', '') }}" min="0" step="0.01" required placeholder="0.00"><div class="form-text">Enter the net amount being credited (which may be a partial credit) as a positive amount. CETTP prints it as a negative credit.</div></div>
-  <div class="col-md-4"><label class="form-label">VAT Amount (TZS)</label><input class="form-control amount-input" type="number" name="vat_amount" id="vat_amount" value="{{ form_data.get('vat_amount', '0.00') }}" min="0" step="0.01"><div class="form-text">Enter the VAT amount being credited; this may be less than the original invoice VAT for a partial credit.</div></div>
+  <div class="col-md-4"><label class="form-label">Net Amount (TZS) <span class="text-danger">*</span></label><input class="form-control amount-input" type="number" name="net_amount" id="net_amount" value="{{ form_data.get('net_amount', '') }}" min="0.01" step="0.01" required placeholder="0.00"><div class="form-text">Enter as a positive amount. CETTP prints it as a negative credit.</div></div>
+  <div class="col-md-4"><label class="form-label">VAT Amount (TZS)</label><input class="form-control amount-input" type="number" name="vat_amount" id="vat_amount" value="{{ form_data.get('vat_amount', '0.00') }}" min="0" step="0.01" value="0.00"><div class="form-text">Enter zero where no VAT applies.</div></div>
   <div class="col-md-4"><label class="form-label">Gross Premium / Total Credit (TZS)</label><input class="form-control" id="gross_amount_preview" readonly value="0.00"><div class="form-text">Calculated as net amount plus VAT; printed as a negative amount.</div></div>
-  <div class="col-md-4"><label class="form-label">Exchange Rate</label><input class="form-control" type="number" name="exchange_rate" value="{{ form_data.get('exchange_rate', '0.00') }}" min="0" step="0.000001"></div>
+  <div class="col-md-4"><label class="form-label">Exchange Rate</label><input class="form-control" type="number" name="exchange_rate" value="{{ form_data.get('exchange_rate', '0.00') }}" min="0" step="0.000001" value="0.00"></div>
  </div></div></div>
  <div class="card shadow-sm mb-4"><div class="card-header bg-white fw-bold">3. Preparation and EFD Reference</div><div class="card-body"><div class="row g-3">
   <div class="col-md-6"><label class="form-label">DR Prepared By <span class="text-danger">*</span></label><input class="form-control" name="prepared_by" maxlength="120" value="{{ form_data.get('prepared_by', actor) }}" required></div>
@@ -45,62 +37,6 @@ document.addEventListener('DOMContentLoaded', function () {
  const net = document.getElementById('net_amount');
  const vat = document.getElementById('vat_amount');
  const gross = document.getElementById('gross_amount_preview');
- const invoiceDate = document.getElementById('original_invoice_date');
- const creditNo = document.getElementById('credit_note_no_preview');
- const efdSelector = document.getElementById('source_efd_selector');
- const efdSourceId = document.getElementById('source_efd_request_id');
- const efdStatus = document.getElementById('efd_prefill_status');
- let numberRequest = 0;
- async function updateCreditNoteNumber() {
-   const current = ++numberRequest;
-   creditNo.value = '';
-   if (!invoiceDate.value) { creditNo.placeholder = 'Select original invoice date'; return; }
-   creditNo.placeholder = 'Generating number...';
-   try {
-     const response = await fetch('{{ url_for("tax_credit_note_next_number") }}?original_invoice_date=' + encodeURIComponent(invoiceDate.value), {headers: {'X-Requested-With': 'XMLHttpRequest'}});
-     const result = await response.json();
-     if (current !== numberRequest) return;
-     if (!response.ok) throw new Error(result.error || 'Unable to generate preview');
-     creditNo.value = result.credit_note_no;
-     creditNo.placeholder = '';
-   } catch (error) {
-     if (current === numberRequest) creditNo.placeholder = 'Number will be assigned on submission';
-   }
- }
- invoiceDate.addEventListener('change', updateCreditNoteNumber);
- if (invoiceDate.value) updateCreditNoteNumber();
- const sourceFieldMap = {
-   insured_name: 'insured_name', mobile_number: 'mobile_number', country: 'country',
-   customer_tin: 'customer_tin', vrn: 'vrn', reference_text: 'reference', agent: 'agent',
-   cover_type: 'cover_type', debit_note_no: 'debit_note_no', premium_description: 'premium_description',
-   net_amount: 'net_amount', vat_amount: 'vat_amount', exchange_rate: 'exchange_rate'
- };
- async function loadEfdSource(id) {
-   if (!id) { efdSourceId.value = ''; efdStatus.textContent = 'Standalone credit note selected. No EFD invoice will be linked.'; return; }
-   efdStatus.textContent = 'Retrieving issued EFD details...';
-   try {
-     const response = await fetch('{{ url_for("tax_credit_note_efd_prefill", request_id=0) }}'.replace('/0/prefill', '/' + encodeURIComponent(id) + '/prefill'), {headers: {'X-Requested-With': 'XMLHttpRequest'}});
-     const data = await response.json();
-     if (!response.ok) throw new Error(data.error || 'Unable to retrieve EFD details.');
-     Object.entries(sourceFieldMap).forEach(([sourceKey, fieldName]) => {
-       const field = document.querySelector('[name="' + fieldName + '"]');
-       if (field && data[sourceKey] !== undefined && data[sourceKey] !== null && String(data[sourceKey]) !== '') field.value = data[sourceKey];
-     });
-     if (data.invoice_date) invoiceDate.value = data.invoice_date;
-     efdSourceId.value = data.request_id;
-     await updateCreditNoteNumber();
-     updateGross();
-     const totalHint = data.source_total_amount ? ' Source EFD amount recorded: ' + Number(data.source_total_amount).toLocaleString('en-US', {minimumFractionDigits:2, maximumFractionDigits:2}) + '.' : '';
-     const sourceCodeHint = data.source_efd_verification_code ? ' Original invoice verification code: ' + data.source_efd_verification_code + '. This is retained as source information and is not the cancellation EFD code.' : '';
-     efdStatus.textContent = 'EFD ' + data.reference + ' retrieved. Available invoice details have been populated; review them and complete any missing fields and the credit-note-specific information.' + totalHint + sourceCodeHint;
-     const cancellationCode = document.querySelector('[name="cancelled_efd_verification_code"]');
-     if (cancellationCode) cancellationCode.value = '';
-   } catch (error) {
-     efdSourceId.value = ''; efdStatus.textContent = error.message;
-   }
- }
- efdSelector.addEventListener('change', () => loadEfdSource(efdSelector.value));
- if (efdSelector.value) loadEfdSource(efdSelector.value);
  function updateGross() {
    const n = Number(net.value || 0), v = Number(vat.value || 0);
    gross.value = (n + v).toLocaleString('en-US', {minimumFractionDigits:2, maximumFractionDigits:2});
