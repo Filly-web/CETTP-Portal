@@ -46,3 +46,14 @@ The Initiator email-only login does not verify ownership of the email address. U
 
 ## V3.0.0 VAT Control Account
 See `README_V3_0_0_VAT_CONTROL_ACCOUNT.md` for the VAT Control Account workflow and `CHANGELOG_V3_0_0_VAT_CONTROL_ACCOUNT.md` for its implementation details. The module adds new tables only; it does not change the existing database URL or Render service configuration.
+
+
+## V3.12.60 – Credit Note EFD integration and schema repair
+
+Before deploying this release, take a PostgreSQL backup and run the additive migration against the exact database used by the CETTP Render web service:
+
+`migrations/V3_12_60_credit_note_schema_repair_and_efd_link.sql`
+
+The migration is idempotent and only creates missing Credit Note tables or adds missing columns/indexes; it does not drop, truncate, or rewrite existing Credit Note records. After it completes successfully, deploy the ZIP and verify `/tax-credit-notes`. If the register still fails, inspect the Render application log for the underlying PostgreSQL SQLSTATE and do not reset the database.
+
+The optional EFD-origin workflow is available only for completed requests with a processed invoice file and TRA verification code. It imports available structured details from digital EFD requests and the request metadata held for manual EFD requests. Missing particulars must be completed by the user. Credit-note net/VAT amounts remain editable to support partial credits.

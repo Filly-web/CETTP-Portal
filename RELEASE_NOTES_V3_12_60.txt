@@ -1,0 +1,27 @@
+CETTP V3.12.60 – Credit Note EFD Integration and Register Schema Repair
+
+1. Optional credit note creation from an existing EFD invoice
+- The Credit Note Generator now lists completed EFD requests already issued in CETTP.
+- Selecting a completed request retrieves the invoice details stored by CETTP, including insured/customer name, TIN, VRN, agent, cover, debit note/reference, premium description, net/VAT amounts and EFD verification code where available.
+- Details not present in the source EFD request remain for the user to complete. Mobile number and credit-note-specific cancellation reason/credit amounts remain user-entered where not held in the EFD request.
+- Standalone credit note generation remains available and unchanged.
+- The source EFD request reference and a snapshot of the retrieved invoice data are retained against the credit note and shown in the register. Multiple credit notes can be created against one issued EFD if required.
+- Only EFD requests with Completed status, a processed invoice file and TRA verification code are eligible.
+
+2. Credit Note Register database error repair
+- Added an idempotent, additive PostgreSQL migration that creates the Credit Note tables if missing and adds any missing expected columns/indexes to older or partially deployed schemas.
+- This addresses common causes of SQLAlchemy ProgrammingError  (SQLSTATE 42P01/42703) when /tax-credit-notes queries tax_credit_notes.
+- The route now logs the underlying exception and presents a clear migration instruction rather than an unhandled HTTP 500.
+- No existing records are deleted, truncated or renumbered.
+
+3. Deployment
+- Back up the production PostgreSQL database.
+- Run migrations/V3_12_60_credit_note_schema_repair_and_efd_link.sql against the same database used by the CETTP Render web service.
+- Deploy this ZIP package after the migration succeeds.
+- Verify /tax-credit-notes, standalone credit note creation, and creation from one completed digital EFD and one completed manual EFD request.
+
+4. Validation performed in this build environment
+- Python syntax compilation: passed.
+- ZIP integrity: passed after packaging.
+- Flask/Jinja application tests and live PostgreSQL migration execution: not run because Flask/SQLAlchemy and production database access are unavailable in this environment.
+- No claim of live Render testing or deployment.
