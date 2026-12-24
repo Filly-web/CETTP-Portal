@@ -28,10 +28,10 @@
   <div class="col-md-6"><label class="form-label">Premium Description <span class="text-danger">*</span></label><input class="form-control" name="premium_description" maxlength="500" value="{{ form_data.get('premium_description', '') }}" placeholder="e.g. Premium for Commercial Vehicles" required></div>
   <div class="col-md-6"><label class="form-label">Debit Note Number <span class="text-danger">*</span></label><input class="form-control" name="debit_note_no" maxlength="100" value="{{ form_data.get('debit_note_no', '') }}" required></div>
   <div class="col-12"><label class="form-label">Cancellation Reason <span class="text-danger">*</span></label><textarea class="form-control" name="cancellation_reason" rows="3" required placeholder="Explain why the original premium / debit note is being credited.">{{ form_data.get('cancellation_reason', '') }}</textarea></div>
-  <div class="col-md-4"><label class="form-label">Net Amount (TZS) <span class="text-danger">*</span></label><input class="form-control amount-input" type="number" name="net_amount" id="net_amount" value="{{ form_data.get('net_amount', '') }}" min="0.01" step="0.01" required placeholder="0.00"><div class="form-text">Enter the net amount being credited (which may be a partial credit) as a positive amount. CETTP prints it as a negative credit.</div></div>
-  <div class="col-md-4"><label class="form-label">VAT Amount (TZS)</label><input class="form-control amount-input" type="number" name="vat_amount" id="vat_amount" value="{{ form_data.get('vat_amount', '0.00') }}" min="0" step="0.01" value="0.00"><div class="form-text">Enter the VAT amount being credited; this may be less than the original invoice VAT for a partial credit.</div></div>
+  <div class="col-md-4"><label class="form-label">Net Amount (TZS) <span class="text-danger">*</span></label><input class="form-control amount-input" type="number" name="net_amount" id="net_amount" value="{{ form_data.get('net_amount', '') }}" min="0" step="0.01" required placeholder="0.00"><div class="form-text">Enter the net amount being credited (which may be a partial credit) as a positive amount. CETTP prints it as a negative credit.</div></div>
+  <div class="col-md-4"><label class="form-label">VAT Amount (TZS)</label><input class="form-control amount-input" type="number" name="vat_amount" id="vat_amount" value="{{ form_data.get('vat_amount', '0.00') }}" min="0" step="0.01"><div class="form-text">Enter the VAT amount being credited; this may be less than the original invoice VAT for a partial credit.</div></div>
   <div class="col-md-4"><label class="form-label">Gross Premium / Total Credit (TZS)</label><input class="form-control" id="gross_amount_preview" readonly value="0.00"><div class="form-text">Calculated as net amount plus VAT; printed as a negative amount.</div></div>
-  <div class="col-md-4"><label class="form-label">Exchange Rate</label><input class="form-control" type="number" name="exchange_rate" value="{{ form_data.get('exchange_rate', '0.00') }}" min="0" step="0.000001" value="0.00"></div>
+  <div class="col-md-4"><label class="form-label">Exchange Rate</label><input class="form-control" type="number" name="exchange_rate" value="{{ form_data.get('exchange_rate', '0.00') }}" min="0" step="0.000001"></div>
  </div></div></div>
  <div class="card shadow-sm mb-4"><div class="card-header bg-white fw-bold">3. Preparation and EFD Reference</div><div class="card-body"><div class="row g-3">
   <div class="col-md-6"><label class="form-label">DR Prepared By <span class="text-danger">*</span></label><input class="form-control" name="prepared_by" maxlength="120" value="{{ form_data.get('prepared_by', actor) }}" required></div>
@@ -73,8 +73,7 @@ document.addEventListener('DOMContentLoaded', function () {
    insured_name: 'insured_name', mobile_number: 'mobile_number', country: 'country',
    customer_tin: 'customer_tin', vrn: 'vrn', reference_text: 'reference', agent: 'agent',
    cover_type: 'cover_type', debit_note_no: 'debit_note_no', premium_description: 'premium_description',
-   net_amount: 'net_amount', vat_amount: 'vat_amount', exchange_rate: 'exchange_rate',
-   cancelled_efd_verification_code: 'cancelled_efd_verification_code'
+   net_amount: 'net_amount', vat_amount: 'vat_amount', exchange_rate: 'exchange_rate'
  };
  async function loadEfdSource(id) {
    if (!id) { efdSourceId.value = ''; efdStatus.textContent = 'Standalone credit note selected. No EFD invoice will be linked.'; return; }
@@ -92,7 +91,10 @@ document.addEventListener('DOMContentLoaded', function () {
      await updateCreditNoteNumber();
      updateGross();
      const totalHint = data.source_total_amount ? ' Source EFD amount recorded: ' + Number(data.source_total_amount).toLocaleString('en-US', {minimumFractionDigits:2, maximumFractionDigits:2}) + '.' : '';
-     efdStatus.textContent = 'EFD ' + data.reference + ' retrieved. Available invoice details have been populated; review them and complete any missing fields and the credit-note-specific information.' + totalHint;
+     const sourceCodeHint = data.source_efd_verification_code ? ' Original invoice verification code: ' + data.source_efd_verification_code + '. This is retained as source information and is not the cancellation EFD code.' : '';
+     efdStatus.textContent = 'EFD ' + data.reference + ' retrieved. Available invoice details have been populated; review them and complete any missing fields and the credit-note-specific information.' + totalHint + sourceCodeHint;
+     const cancellationCode = document.querySelector('[name="cancelled_efd_verification_code"]');
+     if (cancellationCode) cancellationCode.value = '';
    } catch (error) {
      efdSourceId.value = ''; efdStatus.textContent = error.message;
    }

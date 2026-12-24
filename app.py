@@ -2303,7 +2303,9 @@ def _credit_note_efd_prefill(item):
         "premium_description": first("description", "premium_description", default=item.purpose or ""),
         "net_amount": net, "vat_amount": vat, "source_total_amount": source_total,
         "exchange_rate": first("exchange_rate", default="0"),
-        "cancelled_efd_verification_code": item.verification_code or "",
+        # This is the original invoice's code, not the later cancellation/credit-note EFD code.
+        # Keep it in the immutable source snapshot only; never prefill the cancellation-code field.
+        "source_efd_verification_code": item.verification_code or "",
         "snapshot": {"request_id": item.id, "reference": item.reference, "invoice_number": item.invoice_number,
                      "invoice_date": issue_date.isoformat(), "supplier_name": item.supplier_name,
                      "supplier_tin": item.supplier_tin, "amount": str(item.amount or ""),
@@ -2356,8 +2358,9 @@ def tax_credit_note_new():
             premium_description = posted_or_source("premium_description")
             cancellation_reason = request.form.get("cancellation_reason", "").strip()
             prepared_by = request.form.get("prepared_by", "").strip() or _tax_actor_name()
-            cancelled_efd_code = (source_prefill.get("cancelled_efd_verification_code", "") if source_efd
-                                  else request.form.get("cancelled_efd_verification_code", "").strip())
+            # The selected source EFD verification code belongs to the original invoice.
+            # The cancellation/credit-note EFD code must be entered separately when available.
+            cancelled_efd_code = request.form.get("cancelled_efd_verification_code", "").strip()
             note_date = date.fromisoformat(request.form.get("credit_note_date", ""))
             original_date_raw = (source_prefill.get("invoice_date") if source_efd else request.form.get("original_invoice_date", "").strip())
             original_invoice_date = date.fromisoformat(original_date_raw or "")
@@ -2379,10 +2382,10 @@ def tax_credit_note_new():
             too_long = [label for label, (value, limit) in field_limits.items() if len(value) > limit]
             if too_long:
                 raise ValueError("The following field(s) exceed the permitted length: " + ", ".join(too_long))
-            if net_input <= 0 or vat_input < 0 or exchange_rate < 0:
-                raise ValueError("Enter a positive net amount and non-negative VAT and exchange rate. Enter amounts as positive figures; CETTP prints them as negative credit values.")
-            if net_input == 0 and vat_input == 0:
-                raise ValueError("The credit note amount cannot be zero.")
+            if net_input < 0 or vat_input < 0 or exchange_rate < 0:
+                raise ValueError("Enter non-negative net and VAT amounts and a non-negative exchange rate. Enter amounts as positive figures; CETTP prints them as negative credit values.")
+            if net_input + vat_input <= 0:
+                raise ValueError("The total credit note amount cannot be zero. Enter a net amount, VAT amount, or both.")
             if TaxCreditNote.query.filter_by(credit_note_no=credit_note_no).first():
                 raise ValueError("This Credit Note Number has already been processed. Use a unique credit note number.")
             net_amount = -abs(net_input).quantize(Decimal("0.01"))
@@ -2430,8 +2433,9 @@ def tax_credit_note_new():
             flash(str(exc), "danger")
         except Exception:
             db.session.rollback()
-            logger.exception("Credit note generation failed")
-            flash("The credit note could not be generated. No record was saved; check the template and entered information.", "danger")
+            error_ref = uuid.uuid4().hex[:10].upper()
+            logger.exception("Credit note generation failed [reference=%s]", error_ref)
+            flash(f"Credit note generation failed (reference {error_ref}). No record was saved. Please provide this reference to the CETTP administrator so the exact error can be traced in the Render logs.", "danger")
     completed_efd_requests = (EFDInvoiceRequest.query.filter_by(status="Completed")
                               .order_by(EFDInvoiceRequest.updated_at.desc()).limit(500).all())
     return render_template("tax_credit_note_form.html", today=date.today().isoformat(), actor=_tax_actor_name(),

@@ -1,0 +1,11 @@
+CETTP V3.12.61 – Credit Note Generation Reliability
+
+- Corrected EFD prefill so the original invoice verification code is not incorrectly stored as the cancellation/credit-note EFD verification code.
+- Corrected amount validation to permit a valid VAT-only credit while still preventing a zero-total credit note.
+- Removed duplicate HTML value attributes from VAT and exchange-rate inputs.
+- Added a traceable error reference to failed credit-note generation; the detailed exception remains in Render logs.
+- Added an additive, repeatable PostgreSQL migration that repairs absent or partially-created Credit Note tables, identifiers, fields, indexes and EFD/audit relationships.
+- Retained standalone credit-note generation and optional linking to completed EFD requests.
+- No application data is intentionally deleted or overwritten.
+
+Deployment: back up the existing CETTP PostgreSQL database; execute migrations/V3_12_61_credit_note_generation_reliability.sql against that same database; then deploy/restart the web service. Do not reset or replace the database.

@@ -57,3 +57,14 @@ Before deploying this release, take a PostgreSQL backup and run the additive mig
 The migration is idempotent and only creates missing Credit Note tables or adds missing columns/indexes; it does not drop, truncate, or rewrite existing Credit Note records. After it completes successfully, deploy the ZIP and verify `/tax-credit-notes`. If the register still fails, inspect the Render application log for the underlying PostgreSQL SQLSTATE and do not reset the database.
 
 The optional EFD-origin workflow is available only for completed requests with a processed invoice file and TRA verification code. It imports available structured details from digital EFD requests and the request metadata held for manual EFD requests. Missing particulars must be completed by the user. Credit-note net/VAT amounts remain editable to support partial credits.
+
+## V3.12.61 Credit Note migration (required before deployment)
+
+1. Take and verify a backup of the existing CETTP PostgreSQL database.
+2. Open a SQL client connected to the same PostgreSQL database currently used by the CETTP Render web service.
+3. Execute the complete file `migrations/V3_12_61_credit_note_generation_reliability.sql`. Do not run it against a newly-created or unrelated database.
+4. Confirm that `tax_credit_notes` and `tax_credit_note_audit` exist and that the Credit Note columns are present before deploying the new application code.
+5. Deploy this package to the existing Render web service without changing `DATABASE_URL` or resetting the database.
+6. Test the Credit Note Register, standalone generation, and optional generation from a completed EFD. Confirm the generated DOCX downloads and the record appears in the register.
+
+The migration is additive and repeatable. It does not drop, truncate or intentionally overwrite existing credit note data. If it stops with an error, do not continue deployment; retain the complete SQL error and investigate it first.
