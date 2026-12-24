@@ -77,3 +77,8 @@ This release includes a destructive reset of ONLY public.tax_credit_notes and
 public.tax_credit_note_audit. It permanently removes credit note records and audit
 history. Back up and verify the full production database before running the SQL.
 Do not run this migration if the credit note history must be retained.
+
+
+## V3.12.64 — Credit Note definitive reset and verification
+
+This release removes the unnecessary full ORM duplicate lookup before insert. The unique database constraint remains the duplicate safeguard. **The database reset is still a separate, mandatory SQL action.** Back up and verify the full production database, then run `migrations/V3_12_64_credit_note_clean_reset.sql` against the exact PostgreSQL database used by the existing CETTP Render service. Run `migrations/V3_12_64_credit_note_verify.sql` on that same connection. The expected row counts are zero and all model columns must be listed. Only then deploy V3.12.64 and test that the next-number endpoint returns `BITL/CRD/12/2026/1`. The SQL deletes only the credit note register and its audit history; all other CETTP data is preserved.

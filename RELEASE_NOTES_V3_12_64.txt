@@ -1,0 +1,27 @@
+CETTP V3.12.64 — Credit Note definitive reset and generation repair
+
+WHY THIS RELEASE
+The live log pattern shows the numbering query can read credit_note_no, while
+full ORM row selection fails. The generation route previously performed an
+unnecessary full-row duplicate lookup before INSERT. This release removes that
+redundant lookup; the period allocator plus the database UNIQUE constraint
+remain the duplicate controls. It also logs integrity failures distinctly.
+
+MANDATORY DATABASE ACTION
+1. Take and verify a full backup of the production CETTP PostgreSQL database.
+2. Confirm the connection is to the SAME database used by the Render CETTP
+   service (do not change DATABASE_URL).
+3. Execute migrations/V3_12_64_credit_note_clean_reset.sql.
+4. Execute migrations/V3_12_64_credit_note_verify.sql and confirm the correct
+   database/schema and both row counts are zero. Confirm all model columns exist.
+5. Deploy this source package and restart the existing Render service.
+6. Confirm GET /tax-credit-notes/next-number?original_invoice_date=2026-12-24
+   returns BITL/CRD/12/2026/1, then create one test credit note and confirm the
+   DOCX downloads and the register shows exactly one saved record.
+
+DESTRUCTIVE SCOPE
+The SQL permanently deletes ONLY public.tax_credit_notes and
+public.tax_credit_note_audit rows and recreates those two tables. It does not
+reset EFD requests, users, VAT, WHT, bank reconciliation, or any other CETTP
+module. It deliberately does not use CASCADE; unexpected dependencies cause
+rollback. No live database has been accessed or changed by preparing this ZIP.

@@ -18,6 +18,7 @@ import csv, io, smtplib, ssl, logging, hashlib, hmac, re, json, urllib.request, 
 from email.message import EmailMessage
 from decimal import Decimal, InvalidOperation
 from sqlalchemy import UniqueConstraint
+from sqlalchemy.exc import IntegrityError
 from openpyxl import load_workbook, Workbook
 from openpyxl.styles import Font, PatternFill, Alignment
 from openpyxl.utils import get_column_letter
@@ -2386,8 +2387,11 @@ def tax_credit_note_new():
                 raise ValueError("Enter non-negative net and VAT amounts and a non-negative exchange rate. Enter amounts as positive figures; CETTP prints them as negative credit values.")
             if net_input + vat_input <= 0:
                 raise ValueError("The total credit note amount cannot be zero. Enter a net amount, VAT amount, or both.")
-            if TaxCreditNote.query.filter_by(credit_note_no=credit_note_no).first():
-                raise ValueError("This Credit Note Number has already been processed. Use a unique credit note number.")
+            # The period allocator already checks the register while holding a
+            # PostgreSQL transaction-scoped advisory lock. Avoid a full ORM row
+            # lookup here: on a partially migrated table it selects every model
+            # column and can fail before the INSERT. The unique database
+            # constraint remains the final duplicate safeguard.
             net_amount = -abs(net_input).quantize(Decimal("0.01"))
             vat_amount = -abs(vat_input).quantize(Decimal("0.01"))
             gross_amount = (net_amount + vat_amount).quantize(Decimal("0.01"))
@@ -2431,6 +2435,10 @@ def tax_credit_note_new():
         except (ValueError, InvalidOperation) as exc:
             db.session.rollback()
             flash(str(exc), "danger")
+        except IntegrityError:
+            db.session.rollback()
+            logger.exception("Credit note integrity constraint failed")
+            flash("The credit note could not be saved because a database constraint was not satisfied. No record was saved. Please contact the CETTP administrator and provide the Render log details.", "danger")
         except Exception:
             db.session.rollback()
             error_ref = uuid.uuid4().hex[:10].upper()
