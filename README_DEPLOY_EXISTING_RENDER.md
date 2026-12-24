@@ -71,3 +71,9 @@ The migration is additive and repeatable. It does not drop, truncate or intentio
 
 ## V3.12.62 Credit Note Register repair
 Back up the existing production PostgreSQL database first. Execute `migrations/V3_12_62_credit_note_register_query_repair.sql` against the same database referenced by the CETTP Render service, then deploy this package and restart the service. The migration is additive and data-preserving. It does not drop, truncate, delete, or renumber credit note records. If historical duplicate credit note numbers exist, it preserves them and emits a PostgreSQL NOTICE instead of failing while creating the optional unique index.
+
+V3.12.63 CREDIT NOTE RESET WARNING
+This release includes a destructive reset of ONLY public.tax_credit_notes and
+public.tax_credit_note_audit. It permanently removes credit note records and audit
+history. Back up and verify the full production database before running the SQL.
+Do not run this migration if the credit note history must be retained.

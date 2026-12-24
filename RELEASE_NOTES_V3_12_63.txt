@@ -1,0 +1,23 @@
+CETTP V3.12.63 - Credit Note Module Clean Reset
+
+IMPORTANT: This release includes a destructive, credit-note-module-only database reset.
+Running migrations/V3_12_63_credit_note_clean_reset.sql permanently removes all rows
+and replaces only public.tax_credit_notes and public.tax_credit_note_audit.
+
+It does NOT reset the wider CETTP database or affect EFD requests, users, bank
+reconciliation, tax returns, or other application modules.
+
+MANDATORY BEFORE DEPLOYMENT:
+1. Take and verify a full backup of the production PostgreSQL database.
+2. Confirm that permanent deletion of all existing credit note records and audit
+   history is authorised and intended.
+3. Execute the SQL file against the exact database connected to the CETTP Render
+   service. The script runs in a transaction; if it fails, PostgreSQL rolls it back.
+4. Deploy this package and restart the existing CETTP service without changing
+   DATABASE_URL or other environment variables.
+5. Test standalone credit note creation, EFD-linked creation, register listing,
+   document download, and audit logging.
+
+This reset creates clean tables matching the V3.12.63 TaxCreditNote and
+TaxCreditNoteAudit model. It does not prove the original f405 root cause; that
+requires the underlying PostgreSQL exception from the Render traceback.
