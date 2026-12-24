@@ -5,7 +5,8 @@
 <form method="post" class="needs-validation" novalidate>
  <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
  <div class="card shadow-sm mb-4"><div class="card-header bg-white fw-bold">1. Credit Note and Insured Details</div><div class="card-body"><div class="row g-3">
-  <div class="col-md-4"><label class="form-label">Credit Note Number <span class="text-danger">*</span></label><input class="form-control" name="credit_note_no" maxlength="100" value="{{ form_data.get('credit_note_no', '') }}" placeholder="e.g. CRD/12/2026" required></div>
+  <div class="col-md-4"><label class="form-label">Original Invoice Issue Date <span class="text-danger">*</span></label><input class="form-control" type="date" id="original_invoice_date" name="original_invoice_date" value="{{ form_data.get('original_invoice_date', '') }}" required><div class="form-text">The month and year of this date determine the credit note number.</div></div>
+  <div class="col-md-4"><label class="form-label">Auto-generated Credit Note Number</label><input class="form-control fw-bold" id="credit_note_no_preview" value="{{ form_data.get('credit_note_no', '') }}" readonly placeholder="Select original invoice date"><div class="form-text">Format: BITL/CRD/MM/YYYY/sequence. Assigned again securely when saved.</div></div>
   <div class="col-md-4"><label class="form-label">Credit Note Date <span class="text-danger">*</span></label><input class="form-control" type="date" name="credit_note_date" value="{{ form_data.get('credit_note_date', today) }}" required></div>
   <div class="col-md-4"><label class="form-label">Name of Insured <span class="text-danger">*</span></label><input class="form-control" name="insured_name" maxlength="200" value="{{ form_data.get('insured_name', '') }}" required></div>
   <div class="col-md-4"><label class="form-label">Mobile Number <span class="text-danger">*</span></label><input class="form-control" name="mobile_number" maxlength="60" value="{{ form_data.get('mobile_number', '') }}" placeholder="+255..." required></div>
@@ -37,6 +38,27 @@ document.addEventListener('DOMContentLoaded', function () {
  const net = document.getElementById('net_amount');
  const vat = document.getElementById('vat_amount');
  const gross = document.getElementById('gross_amount_preview');
+ const invoiceDate = document.getElementById('original_invoice_date');
+ const creditNo = document.getElementById('credit_note_no_preview');
+ let numberRequest = 0;
+ async function updateCreditNoteNumber() {
+   const current = ++numberRequest;
+   creditNo.value = '';
+   if (!invoiceDate.value) { creditNo.placeholder = 'Select original invoice date'; return; }
+   creditNo.placeholder = 'Generating number...';
+   try {
+     const response = await fetch('{{ url_for("tax_credit_note_next_number") }}?original_invoice_date=' + encodeURIComponent(invoiceDate.value), {headers: {'X-Requested-With': 'XMLHttpRequest'}});
+     const result = await response.json();
+     if (current !== numberRequest) return;
+     if (!response.ok) throw new Error(result.error || 'Unable to generate preview');
+     creditNo.value = result.credit_note_no;
+     creditNo.placeholder = '';
+   } catch (error) {
+     if (current === numberRequest) creditNo.placeholder = 'Number will be assigned on submission';
+   }
+ }
+ invoiceDate.addEventListener('change', updateCreditNoteNumber);
+ if (invoiceDate.value) updateCreditNoteNumber();
  function updateGross() {
    const n = Number(net.value || 0), v = Number(vat.value || 0);
    gross.value = (n + v).toLocaleString('en-US', {minimumFractionDigits:2, maximumFractionDigits:2});

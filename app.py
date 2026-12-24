@@ -129,6 +129,8 @@ class TaxCreditNote(db.Model):
     exchange_rate = db.Column(db.Numeric(18, 6), nullable=False, default=0)
     prepared_by = db.Column(db.String(120), nullable=False)
     credit_note_date = db.Column(db.Date, nullable=False)
+    # Date of the original invoice; numbering is based on this month/year.
+    original_invoice_date = db.Column(db.Date, nullable=True, index=True)
     cancelled_efd_verification_code = db.Column(db.String(180), index=True)
     efd_code_updated_by = db.Column(db.String(120))
     efd_code_updated_at = db.Column(db.DateTime)
@@ -2194,6 +2196,41 @@ def _build_credit_note_docx(data):
     return output.getvalue()
 
 
+def _next_credit_note_number(invoice_date, lock=False):
+    """Return next BITL/CRD/MM/YYYY/N number for the original invoice period.
+
+    The PostgreSQL transaction-scoped advisory lock serializes allocations for
+    the same invoice month/year, preventing duplicate numbers under concurrency.
+    Existing records are scanned so legacy/manual numbers in the same format
+    are respected. The final value is recalculated inside the POST transaction.
+    """
+    period = invoice_date.strftime("%m/%Y")
+    prefix = f"BITL/CRD/{period}/"
+    if lock and db.engine.dialect.name == "postgresql":
+        lock_key = f"cettp-credit-note-number:{period}"
+        db.session.execute(text("SELECT pg_advisory_xact_lock(hashtext(:lock_key))"), {"lock_key": lock_key})
+    existing = (db.session.query(TaxCreditNote.credit_note_no)
+                .filter(TaxCreditNote.credit_note_no.like(prefix + "%")).all())
+    highest = 0
+    for (number,) in existing:
+        suffix = (number or "").rsplit("/", 1)[-1]
+        if suffix.isdigit():
+            highest = max(highest, int(suffix))
+    return f"{prefix}{highest + 1}"
+
+
+@app.route("/tax-credit-notes/next-number")
+def tax_credit_note_next_number():
+    if not _tax_required():
+        return jsonify({"error": "Unauthorized"}), 403
+    raw_date = request.args.get("original_invoice_date", "")
+    try:
+        invoice_date = date.fromisoformat(raw_date)
+    except (TypeError, ValueError):
+        return jsonify({"error": "Select the original invoice issue date."}), 400
+    return jsonify({"credit_note_no": _next_credit_note_number(invoice_date)})
+
+
 @app.route("/tax-credit-notes")
 def tax_credit_notes():
     if not _tax_required():
@@ -2220,7 +2257,6 @@ def tax_credit_note_new():
         return redirect(url_for("home"))
     if request.method == "POST":
         try:
-            credit_note_no = request.form.get("credit_note_no", "").strip()
             insured_name = request.form.get("insured_name", "").strip()
             mobile_number = request.form.get("mobile_number", "").strip()
             country = request.form.get("country", "Tanzania").strip() or "Tanzania"
@@ -2235,6 +2271,9 @@ def tax_credit_note_new():
             prepared_by = request.form.get("prepared_by", "").strip() or _tax_actor_name()
             cancelled_efd_code = request.form.get("cancelled_efd_verification_code", "").strip()
             note_date = date.fromisoformat(request.form.get("credit_note_date", ""))
+            original_invoice_date = date.fromisoformat(request.form.get("original_invoice_date", ""))
+            # Allocate authoritatively on submission; ignore any browser-supplied number.
+            credit_note_no = _next_credit_note_number(original_invoice_date, lock=True)
             net_input = _amount(request.form.get("net_amount", ""))
             vat_input = _amount(request.form.get("vat_amount", "0"))
             exchange_rate = _amount(request.form.get("exchange_rate", "0"))
@@ -2269,6 +2308,7 @@ def tax_credit_note_new():
                 "vat_amount": vat_amount, "gross_amount": gross_amount,
                 "exchange_rate": exchange_rate, "prepared_by": prepared_by,
                 "credit_note_date": note_date,
+                "original_invoice_date": original_invoice_date,
             }
             document_data = _build_credit_note_docx(data)
             filename_base = re.sub(r"[^A-Za-z0-9._-]+", "_", credit_note_no).strip("._-") or "Credit_Note"
@@ -2280,6 +2320,7 @@ def tax_credit_note_new():
                 premium_description=premium_description, cancellation_reason=cancellation_reason,
                 net_amount=net_amount, vat_amount=vat_amount, gross_amount=gross_amount,
                 exchange_rate=exchange_rate, prepared_by=prepared_by, credit_note_date=note_date,
+                original_invoice_date=original_invoice_date,
                 cancelled_efd_verification_code=cancelled_efd_code or None,
                 efd_code_updated_by=_tax_actor_name() if cancelled_efd_code else None,
                 efd_code_updated_at=datetime.utcnow() if cancelled_efd_code else None,
@@ -2288,7 +2329,7 @@ def tax_credit_note_new():
             db.session.add(item)
             db.session.flush()
             db.session.add(TaxCreditNoteAudit(credit_note_id=item.id, actor=_tax_actor_name(),
-                action="Credit note generated", details=f"Generated {credit_note_no}; gross credit {gross_amount:,.2f}; cancelled EFD verification code {'captured' if cancelled_efd_code else 'pending'}"))
+                action="Credit note generated", details=f"Generated {credit_note_no}; original invoice date {original_invoice_date.isoformat()}; gross credit {gross_amount:,.2f}; cancelled EFD verification code {'captured' if cancelled_efd_code else 'pending'}"))
             db.session.commit()
             flash(f"Credit Note {credit_note_no} generated and retained in the Credit Note Register.", "success")
             return redirect(url_for("tax_credit_note_download", credit_note_id=item.id))

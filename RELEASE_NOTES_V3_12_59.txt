@@ -1,0 +1,17 @@
+CETTP V3.12.59 – Credit Note Automatic Numbering
+
+- Credit note numbers are generated in the format BITL/CRD/MM/YYYY/N.
+- MM/YYYY are derived from the original invoice issue date entered by the preparer.
+- The sequence is the next highest number already issued for that invoice month/year and restarts for each new month/year.
+- The number is previewed in the form and authoritatively reallocated during submission.
+- PostgreSQL transaction-scoped advisory locking serializes number allocation per month/year to prevent concurrent duplicate numbers.
+- Original invoice issue date is stored and displayed in the Credit Note Register.
+- Existing credit note records are preserved; the migration adds a nullable date column and index only.
+
+Deployment:
+1. Back up the production PostgreSQL database.
+2. Deploy this ZIP using the existing CETTP deployment process.
+3. Run migrations/V3_12_59_credit_note_auto_numbering.sql once.
+4. Verify credit-note form preview and create a controlled test record.
+
+Note: Legacy credit notes are not renumbered. The next sequence is calculated from existing numbers matching BITL/CRD/MM/YYYY/N for the selected original invoice month/year.
