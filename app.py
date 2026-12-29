@@ -509,6 +509,7 @@ class EFDInvoiceRequest(db.Model):
     original_file_data = db.Column(db.LargeBinary, nullable=False)
     verification_code = db.Column(db.String(100))
     receipt_time = db.Column(db.String(20))
+    verified_at = db.Column(db.DateTime)
     processed_filename = db.Column(db.String(255))
     processed_file_data = db.Column(db.LargeBinary)
     status = db.Column(db.String(40), nullable=False, default="Pending")
@@ -1535,7 +1536,7 @@ def initiator_dashboard():
         status = (item.status or "").strip().lower()
         if status == "draft": return "drafts"
         if status in ("returned for amendment", "returned to initiator"): return "returned"
-        if status == "completed" and item.processed_file_data: return "completed"
+        if status == "completed" and (item.processed_file_data or item.verification_code): return "completed"
         if status in ("rejected", "deleted", "cancelled", "archived"): return "excluded"
         if item.created_at and item.created_at <= cutoff: return "overdue"
         return "awaiting"
@@ -1566,7 +1567,7 @@ def initiator_dashboard():
         recent.append({"reference": item.reference, "request_type": "EFD Invoice", "policy_number": policy,
             "created_at": item.created_at, "status": item.status or "Status not recorded",
             "updated_at": item.updated_at or item.created_at, "url": url_for("efd_request_detail", request_id=item.id),
-            "group": invoice_group(item), "download_url": url_for("efd_request_processed", request_id=item.id) if item.processed_file_data and item.status == "Completed" else None})
+            "group": invoice_group(item), "download_url": url_for("efd_request_processed", request_id=item.id) if (item.processed_file_data or item.verification_code) and item.status == "Completed" else None})
     recent.sort(key=lambda x: x["created_at"] or datetime.min, reverse=True)
     unread = InitiatorNotification.query.filter_by(recipient_email=email, read_at=None).count() if email else 0
     return render_template("initiator_dashboard.html", counts=counts, recent=recent[:10], overdue_days=overdue_days, unread=unread)
@@ -1597,7 +1598,7 @@ def initiator_requests():
         status=(item.status or "").strip().lower()
         if status == "draft": group="drafts"
         elif status in ("returned for amendment","returned to initiator"): group="returned"
-        elif status == "completed" and item.processed_file_data: group="completed"
+        elif status == "completed" and (item.processed_file_data or item.verification_code): group="completed"
         elif status in ("rejected","deleted","cancelled","archived"): group="excluded"
         elif item.created_at and item.created_at <= cutoff: group="overdue"
         else: group="awaiting"
@@ -1606,7 +1607,7 @@ def initiator_requests():
             inv=DigitalTaxInvoice.query.filter_by(request_id=item.id).first(); data=json.loads(inv.invoice_data) if inv and inv.invoice_data else {}
             policy=data.get("policy_number") or data.get("policy_no") or data.get("policy") or "—"
         except Exception: pass
-        rows.append({"reference":item.reference,"request_type":"EFD Invoice","policy_number":policy,"created_at":item.created_at,"status":item.status or "Status not recorded","updated_at":item.updated_at or item.created_at,"url":url_for("efd_request_detail",request_id=item.id),"group":group,"download_url":url_for("efd_request_processed",request_id=item.id) if item.status == "Completed" and item.processed_file_data else None})
+        rows.append({"reference":item.reference,"request_type":"EFD Invoice","policy_number":policy,"created_at":item.created_at,"status":item.status or "Status not recorded","updated_at":item.updated_at or item.created_at,"url":url_for("efd_request_detail",request_id=item.id),"group":group,"download_url":url_for("efd_request_processed",request_id=item.id) if item.status == "Completed" and (item.processed_file_data or item.verification_code) else None})
     rows.sort(key=lambda x:x["created_at"] or datetime.min, reverse=True)
     if filter_key in ("drafts","awaiting","returned","completed","overdue"):
         rows=[r for r in rows if r["group"]==filter_key]
@@ -3980,10 +3981,10 @@ def efd_request_manual_new():
         return render_template("efd_request_manual_new.html")
 
     supplier_name = (request.form.get("supplier_name") or "").strip()
-    purpose = (request.form.get("purpose") or "").strip()
+    purpose = re.sub(r"\s+", " ", (request.form.get("purpose") or "").strip())
     upload = request.files.get("invoice_file")
     if not supplier_name or not purpose or not upload or not upload.filename:
-        flash("Enter the customer/insured name and purpose, and attach the manual Word invoice.", "warning")
+        flash("Enter the customer/insured name and invoice description, and attach the manual Word invoice.", "warning")
         return redirect(url_for("efd_request_manual_new"))
 
     filename = secure_filename(upload.filename)
@@ -3992,6 +3993,7 @@ def efd_request_manual_new():
     if extension not in EFD_REQUEST_ALLOWED or len(file_data) > EFD_REQUEST_MAX_BYTES:
         flash("Attach a Word invoice (.doc or .docx) not exceeding 15 MB.", "danger")
         return redirect(url_for("efd_request_manual_new"))
+
 
     email = _initiator_email()
     item = EFDInvoiceRequest(
@@ -4003,15 +4005,14 @@ def efd_request_manual_new():
     db.session.add(item)
     db.session.flush()
     db.session.add(EFDRequestAudit(request_id=item.id, reference=item.reference,
-        actor=email, action="Manual invoice request submitted",
-        comment=f"Uploaded file: {filename}"))
+        actor=email, action="Manual invoice request submitted", comment=f"Uploaded file: {filename}"))
     db.session.commit()
 
     subject = f"New manual EFD invoice request: {item.reference}"
     body = (f"A manual tax invoice has been submitted for Tax Compliance processing.\n\n"
             f"Reference: {item.reference}\nCustomer/Insured: {item.supplier_name}\n"
             f"Initiator: {item.requester_name} ({item.requester_email})\n"
-            f"Purpose: {item.purpose}\nUploaded invoice: {item.original_filename}\n\n"
+            f"Invoice description: {item.purpose}\nUploaded invoice: {item.original_filename}\n\n"
             "Please log in to CETTP Tax Compliance Workplace to review and process.")
     ok, err = _central_send_email("efd_invoice_requests", "request_submitted", subject,
         body, recipients=(_notification_recipients() or ["faugusti@britam.co.tz"]), reference_id=item.id)
@@ -4503,6 +4504,29 @@ def efd_request_digital_confirm(request_id):
         return redirect(url_for("efd_request_my"))
     return render_template("digital_invoice_confirm.html", item=item, data=data, vat_rate=invoice.vat_rate)
 
+
+@app.route("/efd-requests/manual/duplicate-check", methods=["GET"])
+def efd_request_manual_duplicate_check():
+    if session.get("role") != "initiator": abort(403)
+    customer = re.sub(r"\s+", " ", (request.args.get("customer") or "").strip()).casefold()
+    description = re.sub(r"\s+", " ", (request.args.get("description") or "").strip()).casefold()
+    if not customer or not description:
+        return jsonify({"matches": []})
+    existing = (EFDInvoiceRequest.query
+                .filter(EFDInvoiceRequest.status.notin_(["Rejected", "Cancelled", "Deleted", "Draft"]))
+                .order_by(EFDInvoiceRequest.created_at.desc()).all())
+    matches = []
+    for candidate in existing:
+        if DigitalTaxInvoice.query.filter_by(request_id=candidate.id).first():
+            continue
+        norm_customer = re.sub(r"\s+", " ", (candidate.supplier_name or "").strip()).casefold()
+        norm_description = re.sub(r"\s+", " ", (candidate.purpose or "").strip()).casefold()
+        if norm_customer == customer and norm_description == description:
+            matches.append({"reference": candidate.reference,
+                            "submitted": candidate.created_at.strftime("%d %b %Y %H:%M"),
+                            "status": candidate.status})
+    return jsonify({"matches": matches[:10]})
+
 @app.route("/efd-requests/my")
 def efd_request_my():
     if session.get("role") != "initiator": return redirect(url_for("home"))
@@ -4557,8 +4581,9 @@ def efd_request_request_reprocess(request_id):
     if session.get("role") != "initiator": abort(403)
     item = EFDInvoiceRequest.query.get_or_404(request_id)
     if item.requester_email != _initiator_email(): abort(403)
-    if item.status != "Completed" or not item.processed_file_data:
-        flash("Only a completed invoice with a processed EFD document can be sent for correction.", "warning")
+    has_returned_invoice = bool(item.processed_file_data or (item.verification_code and item.original_file_data))
+    if item.status != "Completed" or not has_returned_invoice:
+        flash("Only a completed invoice with an available invoice attachment can be sent for correction.", "warning")
         return redirect(url_for("efd_request_detail", request_id=item.id))
     comment = (request.form.get("comment") or "").strip()
     if not comment:
@@ -4596,7 +4621,7 @@ def efd_request_detail(request_id):
     except Exception:
         preview=["Inline preview unavailable for this Word format; use the open/view link."]
     digital_invoice = DigitalTaxInvoice.query.filter_by(request_id=item.id).first()
-    return render_template("efd_request_detail.html", item=item, original_preview=preview, digital_invoice=digital_invoice)
+    return render_template("efd_request_detail.html", item=item, original_preview=preview, digital_invoice=digital_invoice, current_role=session.get("role"))
 
 @app.route("/efd-requests/<int:request_id>/return", methods=["POST"])
 def efd_request_return(request_id):
@@ -4716,8 +4741,11 @@ def efd_request_processed(request_id):
     if session.get("role") not in ("tax", "admin", "initiator"): abort(403)
     item=EFDInvoiceRequest.query.get_or_404(request_id)
     if session.get("role") == "initiator" and item.requester_email != _initiator_email(): abort(403)
-    if not item.processed_file_data: abort(404)
-    return send_file(BytesIO(item.processed_file_data), download_name=item.processed_filename or "processed_invoice.docx", as_attachment=True)
+    # Manual workflow returns the exact original uploaded file; digital workflow retains its generated final file.
+    data = item.processed_file_data or (item.original_file_data if not DigitalTaxInvoice.query.filter_by(request_id=item.id).first() and item.verification_code else None)
+    filename = item.processed_filename or item.original_filename or "processed_invoice.docx"
+    if not data: abort(404)
+    return send_file(BytesIO(data), download_name=filename, as_attachment=True)
 
 @app.route("/efd-requests/<int:request_id>/process", methods=["POST"])
 def efd_request_process(request_id):
@@ -4748,6 +4776,13 @@ def efd_request_process(request_id):
     except ValueError as exc:
         flash(str(exc), "warning")
         return redirect(url_for("efd_request_detail", request_id=item.id))
+    raw_verification_date = (request.form.get("verification_date") or "").strip()
+    try:
+        verification_date = datetime.strptime(raw_verification_date, "%Y-%m-%d").date() if raw_verification_date else datetime.utcnow().date()
+        verified_at = datetime.combine(verification_date, datetime.strptime(receipt, "%H:%M:%S").time())
+    except ValueError:
+        flash("Enter a valid verification date and receipt time.", "warning")
+        return redirect(url_for("efd_request_detail", request_id=item.id))
 
     if digital_invoice:
         # Digital invoices already exist in CETTP; generate the final Word document and QR internally.
@@ -4766,21 +4801,14 @@ def efd_request_process(request_id):
         item.processed_file_data = data
         action_comment = f"Digital invoice processed internally; receipt time {receipt}; verification URL {verification_url}"
     else:
-        # Manual invoice requests retain the existing processed-document upload process.
-        if not processed or not processed.filename:
-            flash("Upload the processed Word invoice for this manual request.", "warning")
-            return redirect(url_for("efd_request_detail", request_id=item.id))
-        fname=secure_filename(processed.filename); ext=fname.rsplit(".",1)[-1].lower() if "." in fname else ""
-        data=processed.read(EFD_REQUEST_MAX_BYTES+1)
-        if ext not in EFD_REQUEST_ALLOWED or len(data)>EFD_REQUEST_MAX_BYTES:
-            flash("Processed invoice must be a Word file up to 15 MB.", "danger")
-            return redirect(url_for("efd_request_detail", request_id=item.id))
-        item.processed_filename=fname
-        item.processed_file_data=data
-        action_comment = f"Manual invoice processed; processed document uploaded; receipt time {receipt}"
+        # Keep and return the one original manual attachment. No duplicate file is stored.
+        # New manual requests have no processed-file payload. For legacy requests,
+        # preserve any historical processed attachment rather than deleting it.
+        action_comment = f"Manual invoice processed; original attachment retained and returned; receipt time {receipt}"
 
     item.verification_code=code
     item.receipt_time=receipt
+    item.verified_at=verified_at
     item.status="Completed"
     item.updated_at=datetime.utcnow()
     db.session.add(EFDRequestAudit(request_id=item.id, reference=item.reference,
@@ -4791,20 +4819,20 @@ def efd_request_process(request_id):
     subject=(f"Your corrected EFD invoice is ready: {item.reference}" if is_correction
              else f"Your EFD invoice request has been processed: {item.reference}")
     initiator_portal_url = url_for("efd_request_my", _external=True)
-    body=((f"The administrator has corrected and reprocessed your EFD invoice. The revised final processed invoice is attached to this email.\n\n"
-           if is_correction else "Your digital tax invoice has been processed by Tax Compliance. The final processed invoice is attached to this email.\n\n")
+    is_manual = digital_invoice is None
+    body=((f"The administrator has corrected and reprocessed your EFD invoice.\n\n"
+           if is_correction else ("Your manual invoice has been processed by Tax Compliance. The original invoice attachment remains available in CETTP.\n\n" if is_manual else "Your digital tax invoice has been processed by Tax Compliance.\n\n"))
           + f"Request reference: {item.reference}\nCustomer: {item.supplier_name}\n"
-          + f"TRA verification code: {code}\nReceipt time: {receipt}\n"
-          + f"Final invoice file: {item.processed_filename or 'Processed EFD invoice.docx'}\n\n"
-          + "CETTP DOWNLOAD: You can also download the final processed invoice at any time from CETTP. "
-          + "Log in to your Initiator Portal, open 'My EFD Requests', find this request and select 'Download' "
-          + f"under the Processed Invoice column.\n\nMy EFD Requests: {initiator_portal_url}\n\n"
-          + "Please retain the attached invoice and the CETTP copy for your records.")
+          + f"TRA verification code: {code}\nVerification date/time: {(item.verified_at or datetime.utcnow()).strftime('%d %b %Y %H:%M:%S')}\n"
+          + "CETTP DOWNLOAD: Log in to your Initiator Portal, open 'My EFD Requests', find this request and select 'Download' under the Processed Invoice column.\n\n"
+          + f"My EFD Requests: {initiator_portal_url}\n\n"
+          + "The invoice remains available in CETTP for viewing and downloading.")
+    email_attachments = ([(item.processed_filename or "Processed EFD invoice.docx", item.processed_file_data,
+                           "application/vnd.openxmlformats-officedocument.wordprocessingml.document")]
+                         if item.processed_file_data else None)
     email_ok, email_error = _central_send_email("efd_invoice_requests",
         "correction_reprocessed" if is_correction else "request_processed", subject, body,
-        recipients=[item.requester_email], reference_id=item.id,
-        attachments=[(item.processed_filename or "Processed EFD invoice.docx", item.processed_file_data,
-                      "application/vnd.openxmlformats-officedocument.wordprocessingml.document")])
+        recipients=[item.requester_email], reference_id=item.id, attachments=email_attachments)
     if email_ok:
         flash("Corrected invoice reprocessed. The revised invoice was emailed to the initiator." if is_correction else "Invoice processed and emailed to the initiator.", "success")
     else:
@@ -4818,19 +4846,21 @@ def efd_request_retry_email(request_id):
     item = EFDInvoiceRequest.query.get_or_404(request_id)
     if item.status == "Correction Requested" and not (session.get("role") == "admin" or session.get("is_admin")):
         abort(403)
-    if item.processed_file_data:
+    if item.processed_file_data or (item.verification_code and not DigitalTaxInvoice.query.filter_by(request_id=item.id).first()):
         is_correction = item.status == "Correction Requested"
         subject = (f"Your corrected EFD invoice is ready: {item.reference}" if is_correction
                    else f"Your EFD invoice request has been processed: {item.reference}")
         initiator_portal_url = url_for("efd_request_my", _external=True)
-        body = ((f"Your corrected EFD invoice has been reprocessed. The final revised invoice is attached.\n\n"
-                 if is_correction else "Your digital tax invoice has been processed by Tax Compliance. The final invoice is attached.\n\n")
+        is_manual = not DigitalTaxInvoice.query.filter_by(request_id=item.id).first()
+        body = ((f"Your corrected EFD invoice has been reprocessed.\n\n" if is_correction else
+                 ("Your manual invoice has been processed. The original attachment is retained in CETTP.\n\n" if is_manual else "Your digital tax invoice has been processed by Tax Compliance.\n\n"))
                 + f"Request reference: {item.reference}\nCustomer: {item.supplier_name}\n"
-                + f"Final invoice file: {item.processed_filename or 'Processed EFD invoice.docx'}\n\n"
+                + f"TRA verification code: {item.verification_code or '—'}\n"
+                + f"Verification date/time: {item.verified_at.strftime('%d %b %Y %H:%M:%S') if item.verified_at else item.receipt_time or '—'}\n\n"
                 + "CETTP DOWNLOAD: Log in to your Initiator Portal, open 'My EFD Requests', find this request "
-                + "and select 'Download' under the Processed Invoice column.\n\n"
+                + "and select 'View / Download' under the Invoice column.\n\n"
                 + f"My EFD Requests: {initiator_portal_url}\n\n"
-                + "The final processed invoice remains available in CETTP for future download.")
+                + "The invoice remains available in CETTP for future download.")
         event_key = "correction_reprocessed_retry" if is_correction else "request_processed_retry"
         recipients = [item.requester_email]
     else:
