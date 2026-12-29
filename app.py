@@ -8135,6 +8135,23 @@ def _ensure_cettp_schema():
                 "Refusing automatic table creation; verify DATABASE_URL before deployment."
             )
         db.create_all()  # SQLAlchemy checkfirst creates missing tables only.
+        # V3.12.60 compatibility repair: older production databases may have
+        # efd_invoice_requests but predate the verified_at model column.
+        # Add it before any request query can select the mapped column. This is
+        # idempotent and preserves every existing request and attachment.
+        if "efd_invoice_requests" in set(inspect(db.engine).get_table_names()):
+            efd_request_columns = {
+                column["name"]
+                for column in inspect(db.engine).get_columns("efd_invoice_requests")
+            }
+            if "verified_at" not in efd_request_columns:
+                with db.engine.begin() as conn:
+                    conn.execute(text(
+                        "ALTER TABLE efd_invoice_requests ADD COLUMN verified_at TIMESTAMP NULL"
+                    ))
+                logger.warning(
+                    "Applied additive schema repair: efd_invoice_requests.verified_at added"
+                )
         # Widen the Tax Calendar activity column for descriptive tasks such as
         # "Response to audit findings". PostgreSQL enforces VARCHAR limits, so
         # changing only the model is insufficient for existing Render databases.
