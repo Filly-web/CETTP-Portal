@@ -492,6 +492,61 @@ class TaxDeadline(db.Model):
     updated_at = db.Column(db.DateTime, default=datetime.utcnow, onupdate=datetime.utcnow, nullable=False)
 
 
+
+
+def _build_processed_manual_invoice_docx(original_data, original_filename, verification_code, receipt_time):
+    """Preserve the uploaded DOCX and append its actual TRA verification details and QR."""
+    ext = os.path.splitext(original_filename or "")[1].lower()
+    if ext != ".docx":
+        raise ValueError(
+            f"Manual invoice format '{ext or 'unknown'}' is not supported for automatic QR embedding. "
+            "Upload a DOCX invoice; the original file has been preserved."
+        )
+    if not original_data:
+        raise ValueError("The original uploaded invoice is missing.")
+    try:
+        document = Document(BytesIO(original_data))
+    except Exception as exc:
+        raise ValueError("The original invoice is not a readable DOCX document.") from exc
+
+    verification_url = make_verification_url(verification_code, receipt_time)
+    qr_buffer = make_qr_image(verification_url)
+    if not qr_buffer or not qr_buffer.getvalue():
+        raise ValueError("TRA QR code generation returned an empty image.")
+
+    # Append a verification panel to the existing document; do not rebuild its content.
+    document.add_page_break()
+    heading = document.add_heading("TRA EFD VERIFICATION DETAILS", level=1)
+    heading.keep_with_next = True
+    for label, value in (
+        ("TRA Verification Code", verification_code),
+        ("Receipt Time", receipt_time),
+        ("TRA Verification URL", verification_url),
+    ):
+        paragraph = document.add_paragraph()
+        paragraph.paragraph_format.space_after = Pt(4)
+        run = paragraph.add_run(f"{label}: ")
+        run.bold = True
+        paragraph.add_run(value)
+    document.add_paragraph("TRA Verification QR Code:").runs[0].bold = True
+    qr_buffer.seek(0)
+    document.add_picture(qr_buffer, width=Inches(2.0))
+    out = BytesIO()
+    document.save(out)
+    data = out.getvalue()
+    if not data:
+        raise ValueError("The processed invoice document is empty.")
+    return data, verification_url
+
+
+def _processed_invoice_filename(original_filename):
+    name = os.path.basename(original_filename or "invoice.docx")
+    stem, ext = os.path.splitext(name)
+    if stem.lower().endswith("_processed"):
+        return name
+    return f"{stem}_processed{ext}"
+
+
 class EFDInvoiceRequest(db.Model):
     __tablename__ = "efd_invoice_requests"
     id = db.Column(db.Integer, primary_key=True)
@@ -4545,8 +4600,14 @@ def efd_request_start_review(request_id):
     if session.get("role") not in ("tax", "admin"):
         abort(403)
     item = EFDInvoiceRequest.query.get_or_404(request_id)
-    if item.status not in ("Pending", "Resubmitted"):
-        flash("Only submitted or resubmitted requests can be moved into review.", "warning")
+    # Backward compatibility: older manual EFD requests may carry legacy status
+    # labels. If the original upload is present and no processed document exists,
+    # keep the existing request/reference and allow Tax Compliance to review it.
+    is_manual = DigitalTaxInvoice.query.filter_by(request_id=item.id).first() is None
+    is_unprocessed_manual = bool(is_manual and item.original_file_data and not item.processed_file_data
+                                 and item.status not in ("Completed", "Rejected", "Cancelled", "Deleted", "Draft"))
+    if item.status not in ("Pending", "Resubmitted") and not is_unprocessed_manual:
+        flash("Only submitted or unprocessed manual invoice requests can be moved into review.", "warning")
         return redirect(url_for("efd_request_detail", request_id=item.id))
     old_status = item.status
     item.status = "Under Review"
@@ -4741,8 +4802,8 @@ def efd_request_processed(request_id):
     if session.get("role") not in ("tax", "admin", "initiator"): abort(403)
     item=EFDInvoiceRequest.query.get_or_404(request_id)
     if session.get("role") == "initiator" and item.requester_email != _initiator_email(): abort(403)
-    # Manual workflow returns the exact original uploaded file; digital workflow retains its generated final file.
-    data = item.processed_file_data or (item.original_file_data if not DigitalTaxInvoice.query.filter_by(request_id=item.id).first() and item.verification_code else None)
+    # Never label or serve the original upload as a processed invoice.
+    data = item.processed_file_data
     filename = item.processed_filename or item.original_filename or "processed_invoice.docx"
     if not data: abort(404)
     return send_file(BytesIO(data), download_name=filename, as_attachment=True)
@@ -4801,10 +4862,23 @@ def efd_request_process(request_id):
         item.processed_file_data = data
         action_comment = f"Digital invoice processed internally; receipt time {receipt}; verification URL {verification_url}"
     else:
-        # Keep and return the one original manual attachment. No duplicate file is stored.
-        # New manual requests have no processed-file payload. For legacy requests,
-        # preserve any historical processed attachment rather than deleting it.
-        action_comment = f"Manual invoice processed; original attachment retained and returned; receipt time {receipt}"
+        # Generate from the original bytes already retained in CETTP.
+        try:
+            processed_data, verification_url = _build_processed_manual_invoice_docx(
+                item.original_file_data, item.original_filename, code, receipt
+            )
+            processed_name = _processed_invoice_filename(item.original_filename)
+            item.processed_filename = processed_name
+            item.processed_file_data = processed_data
+            action_comment = (
+                f"Manual invoice processed; original retained; processed file {processed_name}; "
+                f"receipt time {receipt}; verification URL {verification_url}"
+            )
+        except Exception as exc:
+            db.session.rollback()
+            app.logger.exception("Unable to generate processed manual EFD invoice %s", item.reference)
+            flash(f"Could not generate the processed invoice: {exc}", "danger")
+            return redirect(url_for("efd_request_detail", request_id=item.id))
 
     item.verification_code=code
     item.receipt_time=receipt
@@ -4816,14 +4890,16 @@ def efd_request_process(request_id):
         action=("EFD invoice corrected and reprocessed by administrator" if is_correction else "Invoice processed"),
         comment=action_comment))
     db.session.commit()
-    subject=(f"Your corrected EFD invoice is ready: {item.reference}" if is_correction
-             else f"Your EFD invoice request has been processed: {item.reference}")
+    subject=(f"CETTP – Your corrected EFD invoice is ready | {item.reference}" if is_correction
+             else f"CETTP – Your EFD Invoice Has Been Processed | {item.reference}")
     initiator_portal_url = url_for("efd_request_my", _external=True)
     is_manual = digital_invoice is None
     body=((f"The administrator has corrected and reprocessed your EFD invoice.\n\n"
-           if is_correction else ("Your manual invoice has been processed by Tax Compliance. The original invoice attachment remains available in CETTP.\n\n" if is_manual else "Your digital tax invoice has been processed by Tax Compliance.\n\n"))
+           if is_correction else ("Your manual invoice has been processed by Tax Compliance. The processed invoice with embedded TRA QR code is attached; the original remains separately available in CETTP.\n\n" if is_manual else "Your digital tax invoice has been processed by Tax Compliance.\n\n"))
           + f"Request reference: {item.reference}\nCustomer: {item.supplier_name}\n"
-          + f"TRA verification code: {code}\nVerification date/time: {(item.verified_at or datetime.utcnow()).strftime('%d %b %Y %H:%M:%S')}\n"
+          + f"TRA verification code: {code}\nReceipt time: {receipt}\n"
+          + f"TRA verification URL: {make_verification_url(code, receipt)}\n"
+          + f"Verification date/time: {(item.verified_at or datetime.utcnow()).strftime('%d %b %Y %H:%M:%S')}\n"
           + "CETTP DOWNLOAD: Log in to your Initiator Portal, open 'My EFD Requests', find this request and select 'Download' under the Processed Invoice column.\n\n"
           + f"My EFD Requests: {initiator_portal_url}\n\n"
           + "The invoice remains available in CETTP for viewing and downloading.")
@@ -4856,6 +4932,8 @@ def efd_request_retry_email(request_id):
                  ("Your manual invoice has been processed. The original attachment is retained in CETTP.\n\n" if is_manual else "Your digital tax invoice has been processed by Tax Compliance.\n\n"))
                 + f"Request reference: {item.reference}\nCustomer: {item.supplier_name}\n"
                 + f"TRA verification code: {item.verification_code or '—'}\n"
+                + f"Receipt time: {item.receipt_time or '—'}\n"
+                + (f"TRA verification URL: {make_verification_url(item.verification_code, item.receipt_time)}\n" if item.verification_code and item.receipt_time else "")
                 + f"Verification date/time: {item.verified_at.strftime('%d %b %Y %H:%M:%S') if item.verified_at else item.receipt_time or '—'}\n\n"
                 + "CETTP DOWNLOAD: Log in to your Initiator Portal, open 'My EFD Requests', find this request "
                 + "and select 'View / Download' under the Invoice column.\n\n"
