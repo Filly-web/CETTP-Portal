@@ -184,3 +184,7 @@ Calendar reminder recipients are no longer hardcoded: they come from `CETTP_TAX_
 ### Verification
 
 After deploying, use **Email Settings & Logs** in CETTP to send a test email to an approved mailbox. Then inspect Render Cron Job logs after its first run. Confirm the log reports calendar and Investment WHT results, and check the central email log for delivery success/failure. SMTP acceptance means Gmail accepted the message for delivery; it does not guarantee that the recipient's mailbox did not quarantine it. Do not publish the App Password or cron token in tickets, screenshots or source control.
+
+
+## Release V3.12.61
+See `RELEASE_NOTES_V3_12_61.md` for manual invoice EFD QR generation and processed filename behaviour.
