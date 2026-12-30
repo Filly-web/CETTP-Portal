@@ -4679,6 +4679,29 @@ def efd_request_my():
 def efd_request_workplace():
     if session.get("role") not in ("tax", "admin"): return redirect(url_for("home"))
     rows=EFDInvoiceRequest.query.filter(EFDInvoiceRequest.status.notin_(["Deleted", "Draft"])).order_by(EFDInvoiceRequest.created_at.desc()).all()
+    # Load digital invoice amounts in one query. Legacy/manual requests may not
+    # contain a separately recorded VAT breakdown, so show an em dash rather
+    # than infer or misstate their taxable value or VAT.
+    digital_by_request = {}
+    if rows:
+        digital_rows = DigitalTaxInvoice.query.filter(
+            DigitalTaxInvoice.request_id.in_([item.id for item in rows])
+        ).all()
+        for digital in digital_rows:
+            try:
+                payload = json.loads(digital.invoice_data or "{}")
+                net = payload.get("net_amount")
+                vat = payload.get("vat_amount")
+                digital_by_request[digital.request_id] = {
+                    "net": Decimal(str(net)) if net not in (None, "") else None,
+                    "vat": Decimal(str(vat)) if vat not in (None, "") else None,
+                }
+            except (ValueError, TypeError, ArithmeticError):
+                digital_by_request[digital.request_id] = {"net": None, "vat": None}
+    for item in rows:
+        amounts = digital_by_request.get(item.id, {})
+        item.workplace_net_amount = amounts.get("net")
+        item.workplace_vat_amount = amounts.get("vat")
     return render_template("efd_request_workplace.html", requests=rows)
 
 
@@ -4883,6 +4906,95 @@ def efd_request_original(request_id):
     item=EFDInvoiceRequest.query.get_or_404(request_id)
     if session.get("role") == "initiator" and item.requester_email != _initiator_email(): abort(403)
     return send_file(BytesIO(item.original_file_data), download_name=item.original_filename, as_attachment=False)
+
+@app.route("/efd-requests/report.xlsx")
+def efd_request_report_excel():
+    """Export EFD request data with strict role-based row scoping."""
+    role = session.get("role")
+    if role == "initiator":
+        email = _initiator_email()
+        if not email:
+            abort(403)
+        rows = (EFDInvoiceRequest.query
+                .filter(func.lower(EFDInvoiceRequest.requester_email) == email.lower())
+                .order_by(EFDInvoiceRequest.created_at.desc()).all())
+        report_name = "My_EFD_Requests.xlsx"
+        sheet_title = "My EFD Requests"
+    elif role in ("tax", "admin"):
+        # Compliance report is intentionally limited to completed/processed invoices.
+        rows = (EFDInvoiceRequest.query
+                .filter(EFDInvoiceRequest.status == "Completed")
+                .order_by(EFDInvoiceRequest.created_at.desc()).all())
+        report_name = "All_Processed_EFD_Invoices.xlsx"
+        sheet_title = "Processed EFD Invoices"
+    else:
+        abort(403)
+
+    digital_by_request = {}
+    if rows:
+        digital_rows = DigitalTaxInvoice.query.filter(
+            DigitalTaxInvoice.request_id.in_([item.id for item in rows])
+        ).all()
+        for digital in digital_rows:
+            try:
+                payload = json.loads(digital.invoice_data or "{}")
+                net = payload.get("net_amount")
+                vat = payload.get("vat_amount")
+                gross = payload.get("gross_amount")
+                digital_by_request[digital.request_id] = {
+                    "net": Decimal(str(net)) if net not in (None, "") else None,
+                    "vat": Decimal(str(vat)) if vat not in (None, "") else None,
+                    "gross": Decimal(str(gross)) if gross not in (None, "") else None,
+                    "rate": digital.vat_rate,
+                }
+            except (ValueError, TypeError, ArithmeticError):
+                digital_by_request[digital.request_id] = {}
+
+    workbook = Workbook()
+    ws = workbook.active
+    ws.title = sheet_title
+    headers = ["Request Reference", "Customer", "Invoice Description", "Status",
+               "Amount VAT Exclusive (TZS)", "VAT Amount (TZS)", "Gross Amount (TZS)",
+               "VAT Rate (%)", "Initiator Name", "Initiator Email", "Submitted Date",
+               "Last Updated", "EFD Verification Code", "Receipt Time",
+               "TRA Verification URL", "Original Invoice", "Processed Invoice"]
+    ws.append(headers)
+    for item in rows:
+        amounts = digital_by_request.get(item.id, {})
+        verification_url = (f"https://verify.tra.go.tz/{item.verification_code}_{(item.receipt_time or '').replace(':', '')}"
+                            if item.verification_code and item.receipt_time else None)
+        ws.append([
+            item.reference, item.supplier_name, item.purpose, item.status,
+            float(amounts["net"]) if amounts.get("net") is not None else None,
+            float(amounts["vat"]) if amounts.get("vat") is not None else None,
+            float(amounts["gross"]) if amounts.get("gross") is not None else None,
+            amounts.get("rate"), item.requester_name, item.requester_email,
+            item.created_at, item.updated_at, item.verification_code, item.receipt_time,
+            verification_url, item.original_filename, item.processed_filename,
+        ])
+    header_fill = PatternFill("solid", fgColor="17365D")
+    for cell in ws[1]:
+        cell.font = Font(bold=True, color="FFFFFF")
+        cell.fill = header_fill
+        cell.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
+    ws.freeze_panes = "A2"
+    ws.auto_filter.ref = ws.dimensions
+    widths = [22, 30, 42, 22, 24, 20, 22, 14, 26, 32, 21, 21, 24, 16, 58, 32, 32]
+    for index, width in enumerate(widths, start=1):
+        ws.column_dimensions[get_column_letter(index)].width = width
+    for row in ws.iter_rows(min_row=2):
+        for col in (5, 6, 7):
+            row[col - 1].number_format = '#,##0.00'
+        for col in (11, 12):
+            row[col - 1].number_format = 'dd mmm yyyy hh:mm'
+        for cell in row:
+            cell.alignment = Alignment(vertical="top", wrap_text=(cell.column in (2, 3, 15)))
+    output = BytesIO()
+    workbook.save(output)
+    output.seek(0)
+    return send_file(output, as_attachment=True, download_name=report_name,
+                     mimetype="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+
 
 @app.route("/efd-requests/<int:request_id>/processed")
 def efd_request_processed(request_id):
