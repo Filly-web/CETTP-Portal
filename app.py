@@ -2347,7 +2347,7 @@ def tax_credit_notes():
     if not _tax_required():
         return redirect(url_for("home"))
     q = request.args.get("q", "").strip()
-    query = TaxCreditNote.query
+    query = TaxCreditNote.query.filter(TaxCreditNote.status != "Deleted")
     if q:
         like = f"%{q}%"
         query = query.filter(or_(TaxCreditNote.credit_note_no.ilike(like),
@@ -2355,8 +2355,9 @@ def tax_credit_notes():
                                  TaxCreditNote.customer_tin.ilike(like),
                                  TaxCreditNote.cancelled_efd_verification_code.ilike(like)))
     records = query.order_by(TaxCreditNote.credit_note_date.desc(), TaxCreditNote.id.desc()).limit(250).all()
-    total_count = TaxCreditNote.query.count()
-    missing_efd_count = TaxCreditNote.query.filter(or_(TaxCreditNote.cancelled_efd_verification_code.is_(None),
+    active_credit_notes = TaxCreditNote.query.filter(TaxCreditNote.status != "Deleted")
+    total_count = active_credit_notes.count()
+    missing_efd_count = active_credit_notes.filter(or_(TaxCreditNote.cancelled_efd_verification_code.is_(None),
                                                         TaxCreditNote.cancelled_efd_verification_code == "")).count()
     return render_template("tax_credit_notes.html", records=records, q=q,
                            total_count=total_count, missing_efd_count=missing_efd_count)
@@ -2458,6 +2459,27 @@ def tax_credit_note_download(credit_note_id):
     item = TaxCreditNote.query.get_or_404(credit_note_id)
     return send_file(BytesIO(item.document_data), mimetype="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
                      as_attachment=True, download_name=item.document_filename or f"Credit_Note_{item.id}.docx")
+
+
+@app.route("/tax-credit-notes/<int:credit_note_id>/delete", methods=["POST"])
+def tax_credit_note_delete(credit_note_id):
+    """Soft-delete a credit note while preserving its document and audit history."""
+    if not _tax_required():
+        return redirect(url_for("home"))
+    item = TaxCreditNote.query.get_or_404(credit_note_id)
+    if item.status == "Deleted":
+        flash("This credit note is already marked as deleted.", "warning")
+        return redirect(url_for("tax_credit_notes"))
+    item.status = "Deleted"
+    db.session.add(TaxCreditNoteAudit(
+        credit_note_id=item.id,
+        actor=_tax_actor_name(),
+        action="Credit note marked as deleted",
+        details=f"Credit note {item.credit_note_no} was removed from the active register. Original document and audit history retained.",
+    ))
+    db.session.commit()
+    flash(f"Credit Note {item.credit_note_no} was removed from the active register. Its document and audit history were retained.", "success")
+    return redirect(url_for("tax_credit_notes"))
 
 
 @app.route("/tax-credit-notes/<int:credit_note_id>/efd-verification", methods=["POST"])
