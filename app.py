@@ -240,6 +240,9 @@ class PortalEmailLog(db.Model):
     """Central audit log for every outbound CETTP email."""
     __tablename__ = "portal_email_logs"
     id = db.Column(db.Integer, primary_key=True)
+    # Required by the production portal_email_logs schema. Keep a Python-side
+    # default so legacy callers that do not specify a subtype remain compatible.
+    event_type = db.Column(db.String(80), nullable=False, default="notification")
     module = db.Column(db.String(80), nullable=False, index=True)
     event_key = db.Column(db.String(100), nullable=False, index=True)
     reference_id = db.Column(db.Integer, index=True)
@@ -959,7 +962,7 @@ def _notification_recipients():
     return [address.strip() for address in raw.replace(";", ",").split(",") if address.strip()]
 
 
-def _central_send_email(module, event_key, subject, body, recipients=None, reference_id=None, attachments=None, html_body=None):
+def _central_send_email(module, event_key, subject, body, recipients=None, reference_id=None, attachments=None, html_body=None, event_type=None):
     """Send email independently of best-effort audit persistence.
 
     A failure to write the audit row must never prevent the SMTP attempt.
@@ -1038,6 +1041,7 @@ def _central_send_email(module, event_key, subject, body, recipients=None, refer
     # schema/transaction must not suppress an otherwise deliverable email.
     try:
         log = PortalEmailLog(
+            event_type=(event_type or module or "notification")[:80],
             module=(module or "portal")[:80],
             event_key=(event_key or "notification")[:100],
             reference_id=reference_id,

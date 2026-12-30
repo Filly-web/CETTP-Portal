@@ -192,6 +192,7 @@ def send_management_digests(now_local, slot=None):
         ok, _ = _central_send_email(
             "smart_to_do_list", event_key, subject, body,
             recipients=[recipient], reference_id=0, html_body=html_body,
+            event_type="management_digest",
         )
         return 1 if ok else 0
 
@@ -239,10 +240,10 @@ def send_management_digests(now_local, slot=None):
         """), {"event_key": event_key})
         reservation_id = lock_conn.execute(text("""
             INSERT INTO portal_email_logs
-                (module, event_key, reference_id, recipient, subject,
+                (event_type, module, event_key, reference_id, recipient, subject,
                  status, attempts, created_at)
             VALUES
-                ('smart_to_do_list', :event_key, 0, :recipient, :subject,
+                ('management_digest', 'smart_to_do_list', :event_key, 0, :recipient, :subject,
                  'processing', 0, :created_at)
             RETURNING id
         """), {
@@ -266,6 +267,7 @@ def send_management_digests(now_local, slot=None):
         ok, error = _central_send_email(
             "smart_to_do_list", event_key, subject, body,
             recipients=[recipient], reference_id=0, html_body=html_body,
+            event_type="management_digest",
         )
         lock_conn.execute(text("""
             UPDATE portal_email_logs
