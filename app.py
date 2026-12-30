@@ -1,4 +1,5 @@
 import os
+import zipfile
 import uuid
 import calendar as pycalendar
 from datetime import datetime, date, timedelta
@@ -14,6 +15,8 @@ from sqlalchemy import and_, or_, func, delete, inspect, text, Boolean
 from werkzeug.utils import secure_filename
 from werkzeug.security import generate_password_hash, check_password_hash
 from io import BytesIO
+from docx import Document
+from docx.shared import Inches, Pt
 import csv, io, smtplib, ssl, logging, hashlib, hmac, re, json, urllib.request, urllib.error
 from email.message import EmailMessage
 from decimal import Decimal, InvalidOperation
