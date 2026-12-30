@@ -2501,39 +2501,15 @@ def _credit_note_issued_invoice_options():
     return result
 
 
-def _credit_note_pdf(docx_bytes, data):
-    """Convert the populated original Britam master to PDF without redesigning it.
+def _credit_note_word_document(docx_bytes):
+    """Retain and deliver the completed original Britam credit note as DOCX.
 
-    The original master contains the approved Britam branding, signature and stamp.
-    A generic PDF fallback would discard those official elements, so fail safely
-    when LibreOffice is unavailable rather than issue an altered credit note.
+    The populated source template already contains the approved Britam branding,
+    signature and stamp. No PDF conversion or document redesign is performed.
     """
-    import shutil, subprocess, tempfile
-    from pathlib import Path
-    office = shutil.which("libreoffice") or shutil.which("soffice")
-    if not office:
-        raise RuntimeError(
-            "The original Britam credit note template cannot be converted because "
-            "LibreOffice is unavailable. Install the LibreOffice Writer package "
-            "on the hosting service; no redesigned credit note has been generated."
-        )
-    with tempfile.TemporaryDirectory(prefix="cettp-credit-note-") as tmp:
-        src = Path(tmp) / "credit_note.docx"
-        src.write_bytes(docx_bytes)
-        try:
-            proc = subprocess.run(
-                [office, "-env:UserInstallation=file://" + str(Path(tmp) / "lo-profile"),
-                 "--headless", "--convert-to", "pdf", "--outdir", tmp, str(src)],
-                stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=90
-            )
-        except (subprocess.SubprocessError, OSError) as exc:
-            raise RuntimeError("Unable to convert the original Britam credit note template to PDF.") from exc
-        output = Path(tmp) / "credit_note.pdf"
-        if proc.returncode != 0 or not output.exists() or output.stat().st_size < 500:
-            details = (proc.stderr or proc.stdout or b"").decode("utf-8", "replace")[-1200:]
-            logger.error("Britam credit note PDF conversion failed: %s", details)
-            raise RuntimeError("The original Britam credit note could not be converted to PDF. No altered document was issued.")
-        return output.read_bytes()
+    if not isinstance(docx_bytes, (bytes, bytearray)) or not bytes(docx_bytes).startswith(b"PK"):
+        raise ValueError("The completed Britam credit note is not a valid Word DOCX document.")
+    return bytes(docx_bytes)
 
 
 @app.route("/tax-credit-notes")
@@ -2672,9 +2648,9 @@ def tax_credit_note_new():
             data["source_invoice_reference"] = (source_payload.get("debit_note") or source_invoice.invoice_number or source_invoice.reference) if source_invoice else None
             data["cancelled_efd_verification_code"] = cancelled_efd_code
             document_docx = _build_credit_note_docx(data)
-            document_data = _credit_note_pdf(document_docx, data)
+            document_data = _credit_note_word_document(document_docx)
             filename_base = re.sub(r"[^A-Za-z0-9._-]+", "_", credit_note_no).strip("._-") or "Credit_Note"
-            filename = f"Britam_Credit_Note_{filename_base}.pdf"
+            filename = f"Britam_Credit_Note_{filename_base}.docx"
             item = TaxCreditNote(
                 credit_note_no=credit_note_no, insured_name=insured_name, mobile_number=mobile_number,
                 country=country, customer_tin=customer_tin, vrn=vrn or None, reference=reference or None,
@@ -2714,25 +2690,19 @@ def tax_credit_note_download(credit_note_id):
         return redirect(url_for("home"))
     item = TaxCreditNote.query.get_or_404(credit_note_id)
     stored_name = item.document_filename or f"Credit_Note_{item.id}"
-    if stored_name.lower().endswith(".docx") or (item.document_data or b"")[:2] == b"PK":
-        legacy_data = {
-            "credit_note_no": item.credit_note_no, "insured_name": item.insured_name,
-            "mobile_number": item.mobile_number, "country": item.country or "Tanzania",
-            "customer_tin": item.customer_tin, "vrn": item.vrn or "",
-            "reference": item.reference or "", "agent": item.agent, "cover_type": item.cover_type,
-            "debit_note_no": item.debit_note_no, "premium_description": item.premium_description,
-            "cancellation_reason": item.cancellation_reason, "net_amount": item.net_amount,
-            "vat_amount": item.vat_amount, "gross_amount": item.gross_amount,
-            "exchange_rate": item.exchange_rate, "prepared_by": item.prepared_by,
-            "credit_note_date": item.credit_note_date,
-            "source_invoice_reference": item.source_invoice_reference,
-            "cancelled_efd_verification_code": item.cancelled_efd_verification_code,
-        }
-        pdf_data = _credit_note_pdf(item.document_data, legacy_data)
-        filename = re.sub(r"\.docx$", ".pdf", stored_name, flags=re.I)
-        return send_file(BytesIO(pdf_data), mimetype="application/pdf", as_attachment=True, download_name=filename)
-    return send_file(BytesIO(item.document_data), mimetype="application/pdf",
-                     as_attachment=True, download_name=stored_name if stored_name.lower().endswith(".pdf") else f"Credit_Note_{item.id}.pdf")
+    document_data = bytes(item.document_data or b"")
+
+    # New and previously stored Word credit notes are served unchanged as DOCX.
+    if stored_name.lower().endswith(".docx") or document_data.startswith(b"PK"):
+        filename = stored_name if stored_name.lower().endswith(".docx") else f"Britam_Credit_Note_{item.id}.docx"
+        return send_file(BytesIO(document_data), mimetype="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                         as_attachment=True, download_name=filename)
+
+    # Historical PDF records remain downloadable in their original format; this
+    # route never converts a Word document to PDF.
+    filename = stored_name if stored_name.lower().endswith(".pdf") else f"Credit_Note_{item.id}.pdf"
+    return send_file(BytesIO(document_data), mimetype="application/pdf",
+                     as_attachment=True, download_name=filename)
 
 
 @app.route("/tax-credit-notes/<int:credit_note_id>/delete", methods=["POST"])
@@ -4405,13 +4375,19 @@ def _efd_invoice_text_for_amount_extraction(file_data, filename=None):
     """Read text from DOCX/DOC invoices and optionally OCR embedded DOCX images."""
     extension = os.path.splitext(filename or "")[1].lower()
     if extension == ".doc":
-        # Legacy binary Word extraction is optional; antiword is not installed on every host.
+        # Legacy binary DOC extraction is optional. Do not make credit-note
+        # creation depend on an OS utility; users can enter/verify amounts in the form.
+        import shutil
+        antiword = shutil.which("antiword")
+        if not antiword:
+            logger.info("Legacy .doc amount extraction skipped because antiword is unavailable; manual amount entry remains available.")
+            return "", "Legacy DOC extraction unavailable"
         path = None
         try:
             with tempfile.NamedTemporaryFile(suffix=".doc", delete=False) as temp:
                 temp.write(file_data)
                 path = temp.name
-            result = subprocess.run(["antiword", path], capture_output=True, text=True, timeout=25, check=True)
+            result = subprocess.run([antiword, path], capture_output=True, text=True, timeout=25, check=True)
             return result.stdout, "Legacy DOC text (antiword)"
         finally:
             if path and os.path.exists(path):

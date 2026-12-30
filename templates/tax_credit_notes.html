@@ -2,7 +2,7 @@
 {% block title %}Credit Notes | CETTP{% endblock %}
 {% block content %}
 <div class="page-intro d-flex justify-content-between align-items-center flex-wrap gap-3 mb-4">
- <div><div class="eyebrow">TAX COMPLIANCE WORKSPACE</div><h1 class="page-title">Credit Note Register</h1><p class="text-muted mb-0">Create invoice-linked or standalone credit notes, retrieve final PDF documents and track cancelled EFD references.</p></div>
+ <div><div class="eyebrow">TAX COMPLIANCE WORKSPACE</div><h1 class="page-title">Credit Note Register</h1><p class="text-muted mb-0">Create invoice-linked or standalone credit notes, retrieve final Word documents and track cancelled EFD references.</p></div>
  <a class="btn btn-primary" href="{{ url_for('tax_credit_note_new') }}"><i class="bi bi-plus-lg me-1"></i>Create Credit Note</a>
 </div>
 <div class="row g-3 mb-4">
@@ -22,10 +22,10 @@
   <td class="text-end text-danger fw-semibold">{{ '{:,.2f}'.format(r.gross_amount) }}</td>
   <td><form method="post" action="{{ url_for('tax_credit_note_save_efd_code', credit_note_id=r.id) }}" class="d-flex gap-1"><input type="hidden" name="csrf_token" value="{{ csrf_token() }}"><input class="form-control form-control-sm" name="cancelled_efd_verification_code" maxlength="180" value="{{ r.cancelled_efd_verification_code or '' }}" placeholder="Enter cancelled EFD verification code"><button class="btn btn-sm btn-outline-primary">Save</button></form>{% if r.efd_code_updated_at %}<div class="small text-muted mt-1">Updated by {{ r.efd_code_updated_by }} · {{ r.efd_code_updated_at.strftime('%d %b %Y %H:%M') }}</div>{% else %}<div class="small text-warning mt-1">Awaiting EFD verification code</div>{% endif %}</td>
   <td>{{ r.prepared_by }}</td><td>{{ r.created_by }}<div class="small text-muted">{{ r.created_at.strftime('%d %b %Y %H:%M') }}</div></td>
-  <td><a class="btn btn-sm btn-outline-success" href="{{ url_for('tax_credit_note_download', credit_note_id=r.id) }}"><i class="bi bi-file-earmark-pdf me-1"></i>Download PDF</a></td>
+  <td><a class="btn btn-sm btn-outline-success" href="{{ url_for('tax_credit_note_download', credit_note_id=r.id) }}"><i class="bi bi-file-earmark-word me-1"></i>Download Word</a></td>
   <td><form method="post" action="{{ url_for('tax_credit_note_delete', credit_note_id=r.id) }}" onsubmit="return confirm('Mark credit note {{ r.credit_note_no }} as deleted? It will be removed from the active register, but the original document and audit history will be retained for control purposes.');"><input type="hidden" name="csrf_token" value="{{ csrf_token() }}"><button class="btn btn-sm btn-outline-danger" type="submit">Delete</button></form></td>
  </tr>{% else %}<tr><td colspan="10" class="text-center text-muted py-4">No processed credit notes found. Select “Create Credit Note” to generate the first record.</td></tr>{% endfor %}
  </tbody></table></div>
 </div>
-<div class="alert alert-info small mt-4 mb-0"><strong>Record control:</strong> Final credit notes are retained and downloaded as PDF. Invoice-linked notes preserve the source EFD request and original invoice reference; standalone/manual notes remain available without an invoice link. The original credit-note data and audit history are retained.</div>
+<div class="alert alert-info small mt-4 mb-0"><strong>Record control:</strong> Final credit notes are retained and downloaded as Word documents (.docx). Invoice-linked notes preserve the source EFD request and original invoice reference; standalone/manual notes remain available without an invoice link. The original credit-note data and audit history are retained.</div>
 {% endblock %}

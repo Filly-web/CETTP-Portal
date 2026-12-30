@@ -81,3 +81,8 @@ The production logs showed that the Python import errors were followed by a miss
 **Important:** deploy the existing Render Web Service with its Runtime set to **Docker**. Merely uploading a Dockerfile while leaving the service on the Native Python runtime does not install packages from that Dockerfile. Keep the existing database attachment and all environment variables unchanged. The Docker build must pass checks for `libreoffice`, `soffice`, and `antiword`. If the service remains on Native Python, LibreOffice may still be unavailable even though `apt.txt` is present.
 
 No database migration is included. The original Britam credit note template remains unchanged.
+
+
+## V3.12.80 — Word-only credit note output
+
+Credit notes are now generated and retained as the original Britam Word `.docx` document. The credit-note workflow no longer invokes LibreOffice or converts the document to PDF. Deploy this update to the existing CETTP service and keep its existing database attachment and environment variables. No database migration is required. New credit notes download as Word documents; historical PDF records remain available in their original format. Legacy `.doc` amount extraction is optional when antiword is unavailable, and the user can enter/verify amounts manually.
