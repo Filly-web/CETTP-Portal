@@ -576,7 +576,7 @@ def _open_stored_docx(original_data):
 
 
 def _build_processed_manual_invoice_docx(original_data, original_filename, verification_code, receipt_time):
-    """Preserve the uploaded DOCX and append its actual TRA verification details and QR."""
+    """Preserve the uploaded DOCX and append the compact EFD block used on CETTP digital invoices."""
     ext = os.path.splitext(original_filename or "")[1].lower()
     if ext != ".docx":
         raise ValueError(
@@ -590,23 +590,28 @@ def _build_processed_manual_invoice_docx(original_data, original_filename, verif
     if not qr_buffer or not qr_buffer.getvalue():
         raise ValueError("TRA QR code generation returned an empty image.")
 
-    # Append a verification panel to the existing document; do not rebuild its content.
-    document.add_page_break()
-    heading = document.add_heading("TRA EFD VERIFICATION DETAILS", level=1)
-    heading.keep_with_next = True
-    for label, value in (
-        ("TRA Verification Code", verification_code),
-        ("Receipt Time", receipt_time),
-        ("TRA Verification URL", verification_url),
-    ):
-        paragraph = document.add_paragraph()
-        paragraph.paragraph_format.space_after = Pt(4)
-        run = paragraph.add_run(f"{label}: ")
-        run.bold = True
-        paragraph.add_run(value)
-    document.add_paragraph("TRA Verification QR Code:").runs[0].bold = True
+    # Match the compact digital-invoice EFD presentation: no forced page break,
+    # no oversized heading, and no printed long URL. The QR itself carries the URL.
+    from docx.enum.text import WD_ALIGN_PARAGRAPH
+    efd_para = document.add_paragraph()
+    efd_para.alignment = WD_ALIGN_PARAGRAPH.CENTER
+    efd_para.paragraph_format.space_before = Pt(1)
+    efd_para.paragraph_format.space_after = Pt(0)
+    efd_para.paragraph_format.line_spacing = 1.0
+    efd_para.paragraph_format.keep_together = True
+    efd_para.paragraph_format.keep_with_next = False
+
+    title = efd_para.add_run("EFD DETAILS\n")
+    title.bold = True
+    title.font.size = Pt(7)
+    details = efd_para.add_run(f"Code: {verification_code}    Time: {receipt_time}\n")
+    details.font.size = Pt(6)
     qr_buffer.seek(0)
-    document.add_picture(qr_buffer, width=Inches(2.0))
+    picture = efd_para.add_run().add_picture(qr_buffer, width=Inches(0.58))
+    # Keep the QR image inline with the compact details, matching digital invoices.
+    if picture.height is None:
+        picture.height = Inches(0.58)
+
     out = BytesIO()
     document.save(out)
     data = out.getvalue()
