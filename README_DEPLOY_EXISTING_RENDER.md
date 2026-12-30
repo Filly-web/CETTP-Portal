@@ -72,3 +72,12 @@ This release fixes two independent Python import errors and makes the LibreOffic
 5. Test one credit note using a non-critical case first. Confirm the generated PDF retains the approved Britam template, signature and stamp. Also check Render logs to confirm source invoice amount extraction no longer reports missing `subprocess` or `tempfile`.
 
 The existing `apt.txt` is retained for native-runtime deployments, but because LibreOffice was not available in the reported production runtime, the included Dockerfile is the deterministic option. Switching the existing service runtime preserves the service identity and configured environment, but requires a new Docker-based deployment. No database migration is included.
+
+
+## V3.12.79 credit note runtime dependency completion
+
+The production logs showed that the Python import errors were followed by a missing `antiword` executable for legacy `.doc` source invoices, while LibreOffice remained unavailable in the running web service. V3.12.79 adds `antiword` and makes the Docker image verify all required executables during image build.
+
+**Important:** deploy the existing Render Web Service with its Runtime set to **Docker**. Merely uploading a Dockerfile while leaving the service on the Native Python runtime does not install packages from that Dockerfile. Keep the existing database attachment and all environment variables unchanged. The Docker build must pass checks for `libreoffice`, `soffice`, and `antiword`. If the service remains on Native Python, LibreOffice may still be unavailable even though `apt.txt` is present.
+
+No database migration is included. The original Britam credit note template remains unchanged.
