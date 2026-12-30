@@ -663,6 +663,17 @@ class DigitalTaxInvoice(db.Model):
     created_at = db.Column(db.DateTime, nullable=False, default=datetime.utcnow)
 
 
+class EFDInvoiceAmountExtraction(db.Model):
+    """Additive structured extraction results for manually uploaded invoices."""
+    __tablename__ = "efd_invoice_amount_extractions"
+    id = db.Column(db.Integer, primary_key=True)
+    request_id = db.Column(db.Integer, db.ForeignKey("efd_invoice_requests.id", ondelete="CASCADE"), unique=True, nullable=False, index=True)
+    amounts_json = db.Column(db.Text, nullable=False, default="{}")
+    extraction_status = db.Column(db.String(30), nullable=False, default="review_required")
+    source_filename = db.Column(db.String(255))
+    extracted_at = db.Column(db.DateTime, nullable=False, default=datetime.utcnow)
+
+
 class EFDRequestAudit(db.Model):
     __tablename__ = "efd_request_audit"
     id = db.Column(db.Integer, primary_key=True)
@@ -4094,6 +4105,170 @@ def cancellation_tracker_template():
     return send_file(data,mimetype="text/csv",as_attachment=True,download_name="AIMS_Premium_Register_import_template.csv")
 
 
+def _efd_invoice_text_for_amount_extraction(file_data, filename=None):
+    """Read text from DOCX/DOC invoices and optionally OCR embedded DOCX images."""
+    extension = os.path.splitext(filename or "")[1].lower()
+    if extension == ".doc":
+        # Legacy binary Word extraction is optional; antiword is not installed on every host.
+        path = None
+        try:
+            with tempfile.NamedTemporaryFile(suffix=".doc", delete=False) as temp:
+                temp.write(file_data)
+                path = temp.name
+            result = subprocess.run(["antiword", path], capture_output=True, text=True, timeout=25, check=True)
+            return result.stdout, "Legacy DOC text (antiword)"
+        finally:
+            if path and os.path.exists(path):
+                os.unlink(path)
+    doc = _open_stored_docx(file_data)
+    chunks = []
+    for paragraph in doc.paragraphs:
+        if paragraph.text and paragraph.text.strip():
+            chunks.append(paragraph.text.strip())
+    for table in doc.tables:
+        for row in table.rows:
+            cells = [re.sub(r"\s+", " ", cell.text or "").strip() for cell in row.cells]
+            line = " | ".join(value for value in cells if value)
+            if line:
+                chunks.append(line)
+    for section in doc.sections:
+        for part in (section.header, section.footer):
+            for paragraph in part.paragraphs:
+                if paragraph.text and paragraph.text.strip():
+                    chunks.append(paragraph.text.strip())
+            for table in part.tables:
+                for row in table.rows:
+                    line = " | ".join(re.sub(r"\s+", " ", c.text or "").strip() for c in row.cells)
+                    if line.strip(" |"):
+                        chunks.append(line)
+    # If the DOCX includes scanned invoice images, attempt optional local OCR.
+    # Missing OCR software never blocks preview or invoice submission.
+    ocr_used = False
+    try:
+        with zipfile.ZipFile(BytesIO(file_data)) as package:
+            image_names = [n for n in package.namelist() if n.startswith("word/media/") and not n.endswith("/")][:6]
+            for image_name in image_names:
+                image_bytes = package.read(image_name)
+                if not image_bytes or len(image_bytes) > 5 * 1024 * 1024:
+                    continue
+                suffix = os.path.splitext(image_name)[1].lower() or ".png"
+                image_path = None
+                try:
+                    with tempfile.NamedTemporaryFile(suffix=suffix, delete=False) as temp:
+                        temp.write(image_bytes)
+                        image_path = temp.name
+                    ocr = subprocess.run(["tesseract", image_path, "stdout", "--psm", "6"],
+                                         capture_output=True, text=True, timeout=20, check=True)
+                    if ocr.stdout.strip():
+                        chunks.append(ocr.stdout.strip())
+                        ocr_used = True
+                except (OSError, subprocess.SubprocessError):
+                    # OCR is an optional enhancement; continue with native Word text.
+                    pass
+                finally:
+                    if image_path and os.path.exists(image_path):
+                        os.unlink(image_path)
+    except (OSError, zipfile.BadZipFile):
+        pass
+    source = "DOCX text + embedded-image OCR where available" if ocr_used else "DOCX text (paragraphs, tables, headers and footers)"
+    return "\n".join(chunks), source
+
+
+def _efd_parse_amount_token(value):
+    value = (value or "").replace("\x00", " ").strip()
+    value = re.sub(r"(?i)\b(TZS|TZSH|USD|US\$)\b", "", value).strip()
+    value = value.replace(",", "").replace(" ", "")
+    if not re.fullmatch(r"\(?-?\d+(?:\.\d{1,4})?\)?", value):
+        return None
+    try:
+        result = Decimal(value.replace("(", "-").replace(")", ""))
+        return result if result >= 0 else None
+    except InvalidOperation:
+        return None
+
+
+def _extract_efd_invoice_amounts(file_data, filename=None):
+    """Conservative labelled-value extraction; never guesses an unlabeled total."""
+    text_content, text_source = _efd_invoice_text_for_amount_extraction(file_data, filename)
+    lines = [re.sub(r"\s+", " ", line).strip() for line in text_content.splitlines() if line.strip()]
+    patterns = {
+        "net": re.compile(r"\b(net\s*(?:amount|premium|premium\s*before\s*vat)?|amount\s*(?:exclusive|excluding|excl\.?|before)\s*(?:of\s*)?vat|vat\s*exclusive(?:\s*amount)?|total\s*(?:excl\.?|excluding)\s*vat|subtotal\s*before\s*vat|taxable\s*amount)\b", re.I),
+        "vat": re.compile(r"(?:\bvat\s*(?:amount|payable)\b|(?:^|[|;])\s*vat(?=\s*[:=|])|\bvalue\s*added\s*tax\b|\btax\s*amount\b)", re.I),
+        "gross": re.compile(r"\b(grand\s*total|gross\s*(?:amount|premium|total)?|total\s*(?:amount|invoice|payable|premium|inclusive\s*of\s*vat)|amount\s*inclusive\s*(?:of\s*)?vat|total\s*(?:incl\.?|including)\s*vat)\b", re.I),
+        "rate": re.compile(r"\b(vat\s*rate|tax\s*rate)\b", re.I),
+    }
+    found = {"net": None, "vat": None, "gross": None, "rate": None}
+    evidence = {}
+    for key, pattern in patterns.items():
+        for line in lines:
+            match = pattern.search(line)
+            if not match:
+                continue
+            tail = line[match.end():]
+            # Ignore percentages when looking for monetary values; for rate, require an explicit percent.
+            if key == "rate":
+                rate_match = re.search(r"(\d{1,2}(?:\.\d{1,2})?)\s*%", tail)
+                if not rate_match:
+                    rate_match = re.search(r"[:=|]\s*(\d{1,2}(?:\.\d{1,2})?)\s*%", line)
+                if rate_match:
+                    rate = Decimal(rate_match.group(1))
+                    if Decimal("0") < rate <= Decimal("100"):
+                        found[key] = rate
+                        evidence[key] = line[:300]
+                        break
+                continue
+            candidates = re.findall(r"(?<![\w/])(?:TZS\s*)?([0-9][0-9,]*(?:\.\d{1,4})?)(?!\s*%)", tail, re.I)
+            if not candidates:
+                # Common Word table format: label in one cell, amount in the next cell.
+                candidates = re.findall(r"(?:^|\|)\s*(?:TZS\s*)?([0-9][0-9,]*(?:\.\d{1,4})?)\s*(?:\||$)", tail, re.I)
+            for token in candidates:
+                amount = _efd_parse_amount_token(token)
+                if amount is not None:
+                    found[key] = amount
+                    evidence[key] = line[:300]
+                    break
+            if found[key] is not None:
+                break
+    # Derive only when two independent labelled figures and a VAT rate support it.
+    if found["net"] is not None and found["vat"] is not None and found["gross"] is None:
+        found["gross"] = (found["net"] + found["vat"]).quantize(Decimal("0.01"))
+    elif found["gross"] is not None and found["vat"] is not None and found["net"] is None:
+        candidate = found["gross"] - found["vat"]
+        if candidate >= 0:
+            found["net"] = candidate.quantize(Decimal("0.01"))
+    elif found["net"] is not None and found["rate"] is not None and found["vat"] is None:
+        found["vat"] = (found["net"] * found["rate"] / Decimal("100")).quantize(Decimal("0.01"))
+        found["gross"] = found["net"] + found["vat"]
+    elif found["gross"] is not None and found["rate"] is not None and found["net"] is None:
+        found["net"] = (found["gross"] / (Decimal("1") + found["rate"] / Decimal("100"))).quantize(Decimal("0.01"))
+        found["vat"] = found["gross"] - found["net"]
+    complete = all(found[k] is not None for k in ("net", "vat", "gross"))
+    consistent = complete and abs((found["net"] + found["vat"] - found["gross"])) <= Decimal("0.01")
+    result = {k: (str(v) if v is not None else None) for k, v in found.items()}
+    result["evidence"] = evidence
+    result["review_required"] = not bool(consistent)
+    result["text_source"] = text_source
+    return result
+
+
+def _save_efd_amount_extraction(item, extraction):
+    record = EFDInvoiceAmountExtraction.query.filter_by(request_id=item.id).first()
+    status = "matched" if not extraction.get("review_required") else "review_required"
+    if record is None:
+        record = EFDInvoiceAmountExtraction(request_id=item.id)
+        db.session.add(record)
+    record.amounts_json = json.dumps(extraction, ensure_ascii=False)
+    record.extraction_status = status
+    record.source_filename = item.original_filename
+    # Legacy generic amount field is gross only when a labelled/derived gross exists.
+    if extraction.get("gross") is not None:
+        try:
+            item.amount = Decimal(str(extraction["gross"]))
+        except InvalidOperation:
+            pass
+    return record
+
+
 # ---------------------------------------------------------------------------
 # EFD Invoice Request workflow (initiator-to-Tax-Compliance)
 EFD_REQUEST_MAX_BYTES = 15 * 1024 * 1024
@@ -4146,6 +4321,12 @@ def efd_request_manual_new():
     )
     db.session.add(item)
     db.session.flush()
+    if extension in ("docx", "doc"):
+        try:
+            extracted = _extract_efd_invoice_amounts(file_data, filename)
+            _save_efd_amount_extraction(item, extracted)
+        except Exception as exc:
+            app.logger.warning("EFD amount extraction failed for %s: %s", item.reference, exc)
     db.session.add(EFDRequestAudit(request_id=item.id, reference=item.reference,
         actor=email, action="Manual invoice request submitted", comment=f"Uploaded file: {filename}"))
     db.session.commit()
@@ -4679,9 +4860,6 @@ def efd_request_my():
 def efd_request_workplace():
     if session.get("role") not in ("tax", "admin"): return redirect(url_for("home"))
     rows=EFDInvoiceRequest.query.filter(EFDInvoiceRequest.status.notin_(["Deleted", "Draft"])).order_by(EFDInvoiceRequest.created_at.desc()).all()
-    # Load digital invoice amounts in one query. Legacy/manual requests may not
-    # contain a separately recorded VAT breakdown, so show an em dash rather
-    # than infer or misstate their taxable value or VAT.
     digital_by_request = {}
     if rows:
         digital_rows = DigitalTaxInvoice.query.filter(
@@ -4690,18 +4868,42 @@ def efd_request_workplace():
         for digital in digital_rows:
             try:
                 payload = json.loads(digital.invoice_data or "{}")
-                net = payload.get("net_amount")
-                vat = payload.get("vat_amount")
                 digital_by_request[digital.request_id] = {
-                    "net": Decimal(str(net)) if net not in (None, "") else None,
-                    "vat": Decimal(str(vat)) if vat not in (None, "") else None,
+                    "net": Decimal(str(payload["net_amount"])) if payload.get("net_amount") not in (None, "") else None,
+                    "vat": Decimal(str(payload["vat_amount"])) if payload.get("vat_amount") not in (None, "") else None,
+                    "gross": Decimal(str(payload["gross_amount"])) if payload.get("gross_amount") not in (None, "") else None,
+                    "review": False,
                 }
             except (ValueError, TypeError, ArithmeticError):
-                digital_by_request[digital.request_id] = {"net": None, "vat": None}
+                digital_by_request[digital.request_id] = {"net": None, "vat": None, "gross": None, "review": True}
     for item in rows:
-        amounts = digital_by_request.get(item.id, {})
+        amounts = digital_by_request.get(item.id)
+        if amounts is None:
+            extraction = EFDInvoiceAmountExtraction.query.filter_by(request_id=item.id).first()
+            if extraction is None and (item.original_filename or "").lower().endswith((".docx", ".doc")):
+                try:
+                    payload = _extract_efd_invoice_amounts(item.original_file_data, item.original_filename)
+                    extraction = _save_efd_amount_extraction(item, payload)
+                    db.session.commit()
+                except Exception as exc:
+                    db.session.rollback()
+                    app.logger.warning("EFD workplace extraction failed for %s: %s", item.reference, exc)
+            amounts = {"net": None, "vat": None, "gross": None, "review": True}
+            if extraction:
+                try:
+                    payload = json.loads(extraction.amounts_json or "{}")
+                    amounts = {
+                        "net": Decimal(str(payload["net"])) if payload.get("net") not in (None, "") else None,
+                        "vat": Decimal(str(payload["vat"])) if payload.get("vat") not in (None, "") else None,
+                        "gross": Decimal(str(payload["gross"])) if payload.get("gross") not in (None, "") else None,
+                        "review": payload.get("review_required", True),
+                    }
+                except (ValueError, TypeError, InvalidOperation):
+                    pass
         item.workplace_net_amount = amounts.get("net")
         item.workplace_vat_amount = amounts.get("vat")
+        item.workplace_gross_amount = amounts.get("gross")
+        item.workplace_amount_review = amounts.get("review", False)
     return render_template("efd_request_workplace.html", requests=rows)
 
 
@@ -4792,7 +4994,22 @@ def efd_request_detail(request_id):
     except Exception:
         preview=["Inline preview unavailable for this Word format; use the open/view link."]
     digital_invoice = DigitalTaxInvoice.query.filter_by(request_id=item.id).first()
-    return render_template("efd_request_detail.html", item=item, original_preview=preview, digital_invoice=digital_invoice, current_role=session.get("role"))
+    amount_extraction = EFDInvoiceAmountExtraction.query.filter_by(request_id=item.id).first()
+    if not digital_invoice and not amount_extraction and item.original_filename.lower().endswith(".docx"):
+        try:
+            extracted = _extract_efd_invoice_amounts(item.original_file_data, item.original_filename)
+            amount_extraction = _save_efd_amount_extraction(item, extracted)
+            db.session.commit()
+        except Exception as exc:
+            db.session.rollback()
+            app.logger.warning("Legacy EFD amount extraction failed for %s: %s", item.reference, exc)
+    extraction_data = {}
+    if amount_extraction:
+        try:
+            extraction_data = json.loads(amount_extraction.amounts_json or "{}")
+        except (ValueError, TypeError):
+            extraction_data = {}
+    return render_template("efd_request_detail.html", item=item, original_preview=preview, digital_invoice=digital_invoice, amount_extraction=amount_extraction, extraction_data=extraction_data, current_role=session.get("role"))
 
 @app.route("/efd-requests/<int:request_id>/return", methods=["POST"])
 def efd_request_return(request_id):
@@ -4852,6 +5069,7 @@ def efd_request_delete(request_id):
         EFDRequestAudit.query.filter_by(request_id=request_pk).delete(synchronize_session=False)
         PortalEmailLog.query.filter_by(module="efd_invoice_requests", reference_id=request_pk).delete(synchronize_session=False)
         DigitalTaxInvoice.query.filter_by(request_id=request_pk).delete(synchronize_session=False)
+        EFDInvoiceAmountExtraction.query.filter_by(request_id=request_pk).delete(synchronize_session=False)
         # Original and processed invoice attachments are binary columns on the
         # request itself; deleting the row removes both in the same transaction.
         db.session.delete(item)
@@ -4946,16 +5164,57 @@ def efd_request_report_excel():
                     "vat": Decimal(str(vat)) if vat not in (None, "") else None,
                     "gross": Decimal(str(gross)) if gross not in (None, "") else None,
                     "rate": digital.vat_rate,
+                    "review": False,
+                    "source": "digital",
                 }
             except (ValueError, TypeError, ArithmeticError):
                 digital_by_request[digital.request_id] = {}
+
+    # Manual uploads have no DigitalTaxInvoice row. Use their saved extraction
+    # result, and attempt a conservative DOCX extraction for older requests.
+    for item in rows:
+        if item.id in digital_by_request:
+            continue
+        extraction = EFDInvoiceAmountExtraction.query.filter_by(request_id=item.id).first()
+        if extraction is None and (item.original_filename or "").lower().endswith((".docx", ".doc")):
+            try:
+                payload = _extract_efd_invoice_amounts(item.original_file_data, item.original_filename)
+                extraction = _save_efd_amount_extraction(item, payload)
+                db.session.commit()
+            except Exception as exc:
+                db.session.rollback()
+                app.logger.warning("EFD report extraction failed for %s: %s", item.reference, exc)
+                continue
+        if extraction:
+            try:
+                payload = json.loads(extraction.amounts_json or "{}")
+                digital_by_request[item.id] = {
+                    "net": Decimal(str(payload["net"])) if payload.get("net") not in (None, "") else None,
+                    "vat": Decimal(str(payload["vat"])) if payload.get("vat") not in (None, "") else None,
+                    "gross": Decimal(str(payload["gross"])) if payload.get("gross") not in (None, "") else None,
+                    "rate": payload.get("rate"),
+                    "review": payload.get("review_required", True),
+                    "source": "manual",
+                }
+            except (ValueError, TypeError, InvalidOperation):
+                digital_by_request[item.id] = {
+                    "net": None, "vat": None, "gross": None, "rate": None,
+                    "review": True, "source": "manual",
+                }
+
+    for item in rows:
+        if item.id not in digital_by_request:
+            digital_by_request[item.id] = {
+                "net": None, "vat": None, "gross": None, "rate": None,
+                "review": True, "source": "manual",
+            }
 
     workbook = Workbook()
     ws = workbook.active
     ws.title = sheet_title
     headers = ["Request Reference", "Customer", "Invoice Description", "Status",
                "Amount VAT Exclusive (TZS)", "VAT Amount (TZS)", "Gross Amount (TZS)",
-               "VAT Rate (%)", "Initiator Name", "Initiator Email", "Submitted Date",
+               "VAT Rate (%)", "Amount Extraction Review", "Initiator Name", "Initiator Email", "Submitted Date",
                "Last Updated", "EFD Verification Code", "Receipt Time",
                "TRA Verification URL", "Original Invoice", "Processed Invoice"]
     ws.append(headers)
@@ -4968,7 +5227,7 @@ def efd_request_report_excel():
             float(amounts["net"]) if amounts.get("net") is not None else None,
             float(amounts["vat"]) if amounts.get("vat") is not None else None,
             float(amounts["gross"]) if amounts.get("gross") is not None else None,
-            amounts.get("rate"), item.requester_name, item.requester_email,
+            amounts.get("rate"), ("Review required" if amounts.get("review") else ("Extracted from manual invoice" if amounts.get("source") == "manual" else "Recorded digital invoice")), item.requester_name, item.requester_email,
             item.created_at, item.updated_at, item.verification_code, item.receipt_time,
             verification_url, item.original_filename, item.processed_filename,
         ])
@@ -4979,13 +5238,13 @@ def efd_request_report_excel():
         cell.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
     ws.freeze_panes = "A2"
     ws.auto_filter.ref = ws.dimensions
-    widths = [22, 30, 42, 22, 24, 20, 22, 14, 26, 32, 21, 21, 24, 16, 58, 32, 32]
+    widths = [22, 30, 42, 22, 24, 20, 22, 14, 22, 26, 32, 21, 21, 24, 16, 58, 32, 32]
     for index, width in enumerate(widths, start=1):
         ws.column_dimensions[get_column_letter(index)].width = width
     for row in ws.iter_rows(min_row=2):
         for col in (5, 6, 7):
             row[col - 1].number_format = '#,##0.00'
-        for col in (11, 12):
+        for col in (12, 13):
             row[col - 1].number_format = 'dd mmm yyyy hh:mm'
         for cell in row:
             cell.alignment = Alignment(vertical="top", wrap_text=(cell.column in (2, 3, 15)))
