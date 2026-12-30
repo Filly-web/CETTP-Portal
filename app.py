@@ -5115,7 +5115,10 @@ def efd_request_my():
 def efd_request_workplace():
     if session.get("role") not in ("tax", "admin"): return redirect(url_for("home"))
     pending_only = request.args.get("queue", "").lower() == "pending"
-    workplace_query = EFDInvoiceRequest.query.filter(EFDInvoiceRequest.status.notin_(["Deleted", "Draft", "Completed", "Rejected", "Cancelled"]))
+    # The default workplace is the complete submitted-request register, including
+    # Completed/processed invoices. Only non-submitted terminal/draft records are
+    # excluded; the pending-only view is narrowed separately below.
+    workplace_query = EFDInvoiceRequest.query.filter(EFDInvoiceRequest.status.notin_(["Deleted", "Draft", "Rejected", "Cancelled"]))
     if pending_only:
         workplace_query = workplace_query.filter(EFDInvoiceRequest.status.in_(["Pending", "Resubmitted", "Under Review", "Processing", "Correction Requested"]))
     rows=workplace_query.order_by(EFDInvoiceRequest.created_at.asc() if pending_only else EFDInvoiceRequest.created_at.desc()).all()
