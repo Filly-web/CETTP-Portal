@@ -46,3 +46,10 @@ The Initiator email-only login does not verify ownership of the email address. U
 
 ## V3.0.0 VAT Control Account
 See `README_V3_0_0_VAT_CONTROL_ACCOUNT.md` for the VAT Control Account workflow and `CHANGELOG_V3_0_0_VAT_CONTROL_ACCOUNT.md` for its implementation details. The module adds new tables only; it does not change the existing database URL or Render service configuration.
+
+## V3.12.63 DOCX processing fix
+- Deploy this release to the existing CETTP Render service and keep the existing production `DATABASE_URL`, `SECRET_KEY`, Gmail configuration, and other environment variables unchanged.
+- No database migration is included or required.
+- After deployment, open the previously submitted pending manual EFD request and process it without asking the Initiator to upload the invoice again.
+- Confirm the processed download contains the original invoice content plus the TRA verification details and QR image. Confirm the Initiator receives the exact saved processed DOCX attachment.
+- If processing still fails, check the Render application log for the detailed DOCX package/parser diagnostic. Do not delete or replace the original request; retain it for investigation.

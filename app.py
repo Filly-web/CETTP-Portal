@@ -494,6 +494,84 @@ class TaxDeadline(db.Model):
 
 
 
+def _normalise_stored_docx_bytes(original_data):
+    """Convert PostgreSQL/SQLAlchemy binary representations to a clean DOCX byte stream.
+
+    LargeBinary values are normally returned as bytes, but deployments and older rows
+    can surface memoryview/bytearray/file-like values. Handle those explicitly and
+    recognise a base64-encoded legacy value only when it decodes to a valid ZIP.
+    """
+    if original_data is None:
+        raise ValueError("The original uploaded invoice is missing.")
+    if isinstance(original_data, memoryview):
+        data = original_data.tobytes()
+    elif isinstance(original_data, bytearray):
+        data = bytes(original_data)
+    elif isinstance(original_data, bytes):
+        data = original_data
+    elif hasattr(original_data, "read"):
+        try:
+            if hasattr(original_data, "seek"):
+                original_data.seek(0)
+            data = original_data.read()
+        except Exception as exc:
+            raise ValueError(f"The stored invoice stream could not be read: {exc}") from exc
+        if isinstance(data, memoryview):
+            data = data.tobytes()
+        elif isinstance(data, bytearray):
+            data = bytes(data)
+        if not isinstance(data, bytes):
+            raise ValueError("The stored invoice stream did not return binary DOCX data.")
+    elif isinstance(original_data, str):
+        import base64
+        try:
+            candidate = base64.b64decode(original_data, validate=True)
+        except Exception as exc:
+            raise ValueError("The stored invoice is text, not binary DOCX data.") from exc
+        data = candidate
+    else:
+        raise ValueError(f"Unsupported stored invoice data type: {type(original_data).__name__}.")
+
+    if not data:
+        raise ValueError("The original uploaded invoice is empty.")
+    # A few older import paths persisted a base64 string as bytes. Decode only if
+    # the bytes are not already a ZIP and the decoded payload is a valid ZIP.
+    if not zipfile.is_zipfile(BytesIO(data)):
+        try:
+            import base64
+            candidate = base64.b64decode(data, validate=True)
+            if zipfile.is_zipfile(BytesIO(candidate)):
+                data = candidate
+        except Exception:
+            pass
+    return data
+
+
+def _open_stored_docx(original_data):
+    """Validate the DOCX OPC package before handing it to python-docx."""
+    data = _normalise_stored_docx_bytes(original_data)
+    stream = BytesIO(data)
+    if not zipfile.is_zipfile(stream):
+        raise ValueError("The stored .docx attachment is not a valid DOCX/ZIP package. The saved upload may be truncated or may contain a different file format.")
+    stream.seek(0)
+    try:
+        with zipfile.ZipFile(stream, "r") as package:
+            bad_member = package.testzip()
+            names = set(package.namelist())
+            if bad_member:
+                raise ValueError(f"The stored DOCX package is damaged (corrupt member: {bad_member}).")
+            missing = [name for name in ("[Content_Types].xml", "word/document.xml") if name not in names]
+            if missing:
+                raise ValueError("The stored file is a ZIP archive but is missing required Word document parts: " + ", ".join(missing))
+    except zipfile.BadZipFile as exc:
+        raise ValueError(f"The stored DOCX package is damaged: {exc}") from exc
+    try:
+        stream.seek(0)
+        return Document(stream)
+    except Exception as exc:
+        raise ValueError(f"The stored file contains DOCX package parts, but Word document parsing failed ({type(exc).__name__}: {exc}).") from exc
+
+
 def _build_processed_manual_invoice_docx(original_data, original_filename, verification_code, receipt_time):
     """Preserve the uploaded DOCX and append its actual TRA verification details and QR."""
     ext = os.path.splitext(original_filename or "")[1].lower()
@@ -502,12 +580,7 @@ def _build_processed_manual_invoice_docx(original_data, original_filename, verif
             f"Manual invoice format '{ext or 'unknown'}' is not supported for automatic QR embedding. "
             "Upload a DOCX invoice; the original file has been preserved."
         )
-    if not original_data:
-        raise ValueError("The original uploaded invoice is missing.")
-    try:
-        document = Document(BytesIO(original_data))
-    except Exception as exc:
-        raise ValueError("The original invoice is not a readable DOCX document.") from exc
+    document = _open_stored_docx(original_data)
 
     verification_url = make_verification_url(verification_code, receipt_time)
     qr_buffer = make_qr_image(verification_url)
@@ -4048,7 +4121,13 @@ def efd_request_manual_new():
     if extension not in EFD_REQUEST_ALLOWED or len(file_data) > EFD_REQUEST_MAX_BYTES:
         flash("Attach a Word invoice (.doc or .docx) not exceeding 15 MB.", "danger")
         return redirect(url_for("efd_request_manual_new"))
-
+    if extension == "docx":
+        try:
+            _open_stored_docx(file_data)
+        except Exception as exc:
+            app.logger.warning("Rejected unreadable DOCX upload %s: %s", filename, exc)
+            flash(f"The attached .docx file could not be validated as a readable Word document: {exc}", "danger")
+            return redirect(url_for("efd_request_manual_new"))
 
     email = _initiator_email()
     item = EFDInvoiceRequest(
