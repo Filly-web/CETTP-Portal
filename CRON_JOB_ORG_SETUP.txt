@@ -1,0 +1,60 @@
+CETTP V3.12.77 – Unified Cron Notifications
+============================================
+
+This release adds one authenticated endpoint for the scheduled email reminder
+modules already present in CETTP V3.12.76. Existing endpoints and the existing
+Render runner are retained for backward compatibility.
+
+Unified URL (replace the host with your live CETTP domain):
+  https://YOUR-CETTP-DOMAIN/cron/notifications/run
+
+HTTP method:
+  POST
+
+Required request header (recommended for cron-job.org):
+  X-CETTP-CRON-TOKEN: <same secret value configured in Render>
+
+Alternatively, the endpoint accepts:
+  Authorization: Bearer <same secret value configured in Render>
+
+Required Render environment variable:
+  CETTP_UNIFIED_CRON_TOKEN=<a long random secret you generate>
+
+Keep the existing environment variables used by the modules:
+  DATABASE_URL
+  SECRET_KEY
+  SMTP_HOST / SMTP_PORT / SMTP_USERNAME / SMTP_PASSWORD / SMTP_FROM
+  CETTP_TAX_COMPLIANCE_EMAIL
+  INVESTMENT_WHT_CRON_TOKEN
+  (plus any other SMTP settings already required by your deployment)
+
+cron-job.org configuration:
+  URL: https://YOUR-CETTP-DOMAIN/cron/notifications/run
+  Schedule: Every 15 minutes
+  Request method: POST
+  Request body: empty
+  Custom header: X-CETTP-CRON-TOKEN = the exact CETTP_UNIFIED_CRON_TOKEN value
+
+Why every 15 minutes: Smart To-Do reminder logic expects regular polling and
+uses its own due-time checks and de-duplication. Tax Calendar and Investment
+WHT reminders also retain their existing de-duplication logic, so polling does
+not intentionally resend already-recorded reminder events.
+
+Modules invoked:
+  1. Tax Compliance Calendar reminders
+  2. Investment WHT maturity / certificate follow-up reminders
+  3. Smart To-Do task reminders and management digests
+
+Security and compatibility:
+  - The endpoint accepts POST only and requires the configured shared secret.
+  - Do not put the secret in the URL or query string.
+  - Existing standalone reminder endpoints remain available.
+  - Existing database tables and records are not migrated or deleted by this change.
+  - Each module is attempted independently; the response reports module results
+    and returns HTTP 500 if one or more modules fail.
+
+Generate a secret (run locally, do not paste it into source code):
+  python -c "import secrets; print(secrets.token_urlsafe(48))"
+
+Set the generated value as CETTP_UNIFIED_CRON_TOKEN in the CETTP Web Service's
+Render environment, then paste the same value into cron-job.org's custom header.

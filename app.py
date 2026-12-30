@@ -1378,6 +1378,71 @@ def smart_todo_scheduled_check():
         return jsonify({"ok": False, "error": "Scheduled check failed; inspect CETTP application logs"}), 500
 
 
+@app.route("/cron/notifications/run", methods=["POST"])
+@csrf.exempt
+def unified_scheduled_notifications():
+    """Run all CETTP scheduled email reminders from one authenticated cron URL."""
+    expected = os.environ.get("CETTP_UNIFIED_CRON_TOKEN", "").strip()
+    auth_header = request.headers.get("Authorization", "").strip()
+    supplied = auth_header[7:].strip() if auth_header.lower().startswith("bearer ") else request.headers.get("X-CETTP-CRON-TOKEN", "").strip()
+    if not expected or not supplied or not hmac.compare_digest(expected, supplied):
+        return jsonify({"ok": False, "error": "Unauthorized"}), 401
+
+    results = {"tax_calendar": None, "investment_wht": None, "smart_to_do": None}
+    errors = []
+
+    # Run each module independently so one failure does not prevent the others.
+    try:
+        from calendar_reminders import run as run_calendar_reminders
+        results["tax_calendar"] = run_calendar_reminders()
+    except Exception as exc:
+        db.session.rollback()
+        logger.exception("Unified cron: tax calendar reminders failed")
+        errors.append({"module": "tax_calendar", "error": f"{type(exc).__name__}: {exc}"})
+
+    try:
+        investment_token = os.environ.get("INVESTMENT_WHT_CRON_TOKEN", "").strip()
+        if not investment_token:
+            raise RuntimeError("INVESTMENT_WHT_CRON_TOKEN is not configured")
+        # Invoke the existing protected view in an isolated request context,
+        # preserving its existing token check and reminder de-duplication.
+        with app.test_request_context(
+            "/tax-investment-wht/reminders/run", method="POST",
+            headers={"X-CETTP-CRON-TOKEN": investment_token},
+        ):
+            wht_response = tax_investment_wht_run_reminders()
+        if isinstance(wht_response, tuple):
+            response_obj, status_code = wht_response
+            if status_code != 200:
+                raise RuntimeError(f"Investment WHT reminder returned HTTP {status_code}")
+            wht_response = response_obj
+        if hasattr(wht_response, "get_json"):
+            results["investment_wht"] = wht_response.get_json(silent=True) or {"status": "completed"}
+        else:
+            results["investment_wht"] = {"status": "completed"}
+    except Exception as exc:
+        db.session.rollback()
+        logger.exception("Unified cron: Investment WHT reminders failed")
+        errors.append({"module": "investment_wht", "error": f"{type(exc).__name__}: {exc}"})
+
+    try:
+        from smart_todo_reminders import run_smart_todo_reminders
+        results["smart_to_do"] = run_smart_todo_reminders()
+    except Exception as exc:
+        db.session.rollback()
+        logger.exception("Unified cron: Smart To-Do reminders failed")
+        errors.append({"module": "smart_to_do", "error": f"{type(exc).__name__}: {exc}"})
+
+    status_code = 500 if errors else 200
+    return jsonify({
+        "ok": not errors,
+        "message": "Unified CETTP notification run completed" if not errors else "One or more notification modules failed; inspect CETTP application logs",
+        "results": results,
+        "errors": errors,
+        "checked_at_eat": datetime.now(ZoneInfo("Africa/Dar_es_Salaam")).strftime("%Y-%m-%d %H:%M:%S %Z"),
+    }), status_code
+
+
 @app.route("/smart-to-do/day-names", methods=["POST"])
 def smart_todo_day_names_save():
     _smart_todo_access_required()
