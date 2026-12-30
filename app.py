@@ -4192,9 +4192,9 @@ def _extract_efd_invoice_amounts(file_data, filename=None):
     text_content, text_source = _efd_invoice_text_for_amount_extraction(file_data, filename)
     lines = [re.sub(r"\s+", " ", line).strip() for line in text_content.splitlines() if line.strip()]
     patterns = {
-        "net": re.compile(r"\b(net\s*(?:amount|premium|premium\s*before\s*vat)?|amount\s*(?:exclusive|excluding|excl\.?|before)\s*(?:of\s*)?vat|vat\s*exclusive(?:\s*amount)?|total\s*(?:excl\.?|excluding)\s*vat|subtotal\s*before\s*vat|taxable\s*amount)\b", re.I),
-        "vat": re.compile(r"(?:\bvat\s*(?:amount|payable)\b|(?:^|[|;])\s*vat(?=\s*[:=|])|\bvalue\s*added\s*tax\b|\btax\s*amount\b)", re.I),
-        "gross": re.compile(r"\b(grand\s*total|gross\s*(?:amount|premium|total)?|total\s*(?:amount|invoice|payable|premium|inclusive\s*of\s*vat)|amount\s*inclusive\s*(?:of\s*)?vat|total\s*(?:incl\.?|including)\s*vat)\b", re.I),
+        "net": re.compile(r"\b(net\s*(?:amount|premium|premium\s*before\s*vat)?|amount\s*(?:exclusive|excluding|excl\.?|before)\s*(?:of\s*)?vat|vat\s*exclusive(?:\s*amount)?|total\s*(?:excl\.?|excluding)\s*vat|subtotal(?:\s*before\s*vat)?|sub\s*total|taxable\s*(?:amount|value)|value\s*before\s*vat|premium\s*before\s*vat|amount\s*before\s*vat)\b", re.I),
+        "vat": re.compile(r"(?:\bvat\s*(?:amount|payable|\d{1,2}(?:\.\d+)?\s*%)|(?:^|[|;])\s*vat(?=\s*[:=|])|\bvalue\s*added\s*tax\b|\btax\s*amount\b)", re.I),
+        "gross": re.compile(r"\b(grand\s*total|invoice\s*total|gross\s*(?:amount|premium|total)?|total\s*(?:amount|invoice|payable|premium|due|inclusive\s*of\s*vat)|amount\s*inclusive\s*(?:of\s*)?vat|total\s*(?:incl\.?|including)\s*vat|amount\s*payable)\b", re.I),
         "rate": re.compile(r"\b(vat\s*rate|tax\s*rate)\b", re.I),
     }
     found = {"net": None, "vat": None, "gross": None, "rate": None}
@@ -4217,7 +4217,7 @@ def _extract_efd_invoice_amounts(file_data, filename=None):
                         evidence[key] = line[:300]
                         break
                 continue
-            candidates = re.findall(r"(?<![\w/])(?:TZS\s*)?([0-9][0-9,]*(?:\.\d{1,4})?)(?!\s*%)", tail, re.I)
+            candidates = re.findall(r"(?<![\w/])(?:TZS\s*|TSh\s*|USD\s*|\$\s*)?([0-9][0-9,]*(?:\.\d{1,4})?)(?!\s*%)", tail, re.I)
             if not candidates:
                 # Common Word table format: label in one cell, amount in the next cell.
                 candidates = re.findall(r"(?:^|\|)\s*(?:TZS\s*)?([0-9][0-9,]*(?:\.\d{1,4})?)\s*(?:\||$)", tail, re.I)
@@ -4880,7 +4880,7 @@ def efd_request_workplace():
         amounts = digital_by_request.get(item.id)
         if amounts is None:
             extraction = EFDInvoiceAmountExtraction.query.filter_by(request_id=item.id).first()
-            if extraction is None and (item.original_filename or "").lower().endswith((".docx", ".doc")):
+            if (item.original_filename or "").lower().endswith((".docx", ".doc")) and item.original_file_data:
                 try:
                     payload = _extract_efd_invoice_amounts(item.original_file_data, item.original_filename)
                     extraction = _save_efd_amount_extraction(item, payload)
@@ -5176,7 +5176,7 @@ def efd_request_report_excel():
         if item.id in digital_by_request:
             continue
         extraction = EFDInvoiceAmountExtraction.query.filter_by(request_id=item.id).first()
-        if extraction is None and (item.original_filename or "").lower().endswith((".docx", ".doc")):
+        if (item.original_filename or "").lower().endswith((".docx", ".doc")) and item.original_file_data:
             try:
                 payload = _extract_efd_invoice_amounts(item.original_file_data, item.original_filename)
                 extraction = _save_efd_amount_extraction(item, payload)
@@ -5227,7 +5227,7 @@ def efd_request_report_excel():
             float(amounts["net"]) if amounts.get("net") is not None else None,
             float(amounts["vat"]) if amounts.get("vat") is not None else None,
             float(amounts["gross"]) if amounts.get("gross") is not None else None,
-            amounts.get("rate"), ("Review required" if amounts.get("review") else ("Extracted from manual invoice" if amounts.get("source") == "manual" else "Recorded digital invoice")), item.requester_name, item.requester_email,
+            amounts.get("rate"), ("Review required: missing/unverified figures" if amounts.get("review") else ("Extracted from manual invoice" if amounts.get("source") == "manual" else "Recorded digital invoice")), item.requester_name, item.requester_email,
             item.created_at, item.updated_at, item.verification_code, item.receipt_time,
             verification_url, item.original_filename, item.processed_filename,
         ])
