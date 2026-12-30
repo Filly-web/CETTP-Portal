@@ -1,9 +1,17 @@
 {% extends "base.html" %}
 {% block title %}Create Credit Note | CETTP{% endblock %}
 {% block content %}
-<div class="page-intro d-flex justify-content-between align-items-center flex-wrap gap-3 mb-4"><div><div class="eyebrow">TAX COMPLIANCE WORKSPACE</div><h1 class="page-title">Create Credit Note</h1><p class="text-muted mb-0">Complete the highlighted-field information from the retained Britam Credit Note template. CETTP will generate and retain the completed Word document.</p></div><a class="btn btn-outline-secondary" href="{{ url_for('tax_credit_notes') }}"><i class="bi bi-arrow-left me-1"></i>Back to Register</a></div>
+<div class="page-intro d-flex justify-content-between align-items-center flex-wrap gap-3 mb-4"><div><div class="eyebrow">TAX COMPLIANCE WORKSPACE</div><h1 class="page-title">Create Credit Note</h1><p class="text-muted mb-0">Create a credit note against an issued CETTP invoice, or continue with a standalone manual credit note. The final retained document downloads as PDF.</p></div><a class="btn btn-outline-secondary" href="{{ url_for('tax_credit_notes') }}"><i class="bi bi-arrow-left me-1"></i>Back to Register</a></div>
 <form method="post" class="needs-validation" novalidate>
  <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+ <input type="hidden" name="credit_note_mode" id="credit_note_mode" value="{{ form_data.get('credit_note_mode', 'manual') }}">
+ <div class="card shadow-sm mb-4"><div class="card-header bg-white fw-bold">Credit Note Source</div><div class="card-body">
+  <div class="row g-3 align-items-end">
+   <div class="col-md-4"><label class="form-label">Credit Note Type</label><select class="form-select" id="creditNoteMode"><option value="manual" {% if form_data.get('credit_note_mode', 'manual') != 'linked' %}selected{% endif %}>Manual / Standalone (no invoice link)</option><option value="linked" {% if form_data.get('credit_note_mode') == 'linked' %}selected{% endif %}>Against an issued CETTP invoice</option></select></div>
+   <div class="col-md-8" id="linkedInvoicePanel" {% if form_data.get('credit_note_mode') != 'linked' %}hidden{% endif %}><label class="form-label">Search and select an issued invoice</label><input class="form-control mb-2" id="issuedInvoiceSearch" type="search" placeholder="Search invoice number, customer, TIN or request reference"><select class="form-select" name="source_efd_request_id" id="source_efd_request_id"><option value="">Choose an issued invoice</option>{% for inv in invoice_options %}<option value="{{ inv.id }}" {% if form_data.get('source_efd_request_id')|string == inv.id|string %}selected{% endif %}>{{ inv.invoice_number }} · {{ inv.customer }} · TIN {{ inv.tin or '—' }} · {{ inv.reference }} · {{ inv.currency }} {{ inv.gross or 'Amount unavailable' }}</option>{% endfor %}</select><div class="form-text">Only completed EFD invoices with a processed invoice document are listed. Selecting an invoice automatically fills the customer, invoice and amount details below.</div></div>
+  </div>
+  {% if not invoice_options %}<div class="alert alert-warning small mt-3 mb-0">No completed issued EFD invoices are currently available for linking. You can still create a manual standalone credit note.</div>{% endif %}
+ </div></div>
  <div class="card shadow-sm mb-4"><div class="card-header bg-white fw-bold">1. Credit Note and Insured Details</div><div class="card-body"><div class="row g-3">
   <div class="col-md-4"><label class="form-label">Credit Note Number <span class="text-danger">*</span></label><input class="form-control" name="credit_note_no" maxlength="100" value="{{ form_data.get('credit_note_no', '') }}" placeholder="e.g. CRD/12/2026" required></div>
   <div class="col-md-4"><label class="form-label">Credit Note Date <span class="text-danger">*</span></label><input class="form-control" type="date" name="credit_note_date" value="{{ form_data.get('credit_note_date', today) }}" required></div>
@@ -28,8 +36,8 @@
  <div class="card shadow-sm mb-4"><div class="card-header bg-white fw-bold">3. Preparation and EFD Reference</div><div class="card-body"><div class="row g-3">
   <div class="col-md-6"><label class="form-label">DR Prepared By <span class="text-danger">*</span></label><input class="form-control" name="prepared_by" maxlength="120" value="{{ form_data.get('prepared_by', actor) }}" required></div>
   <div class="col-md-6"><label class="form-label">Cancelled EFD Verification Code</label><input class="form-control" name="cancelled_efd_verification_code" maxlength="180" value="{{ form_data.get('cancelled_efd_verification_code', '') }}" placeholder="Enter the verification code of the EFD being cancelled, if available"></div>
- </div><div class="alert alert-info small mt-3 mb-0">The cancelled EFD verification code is stored against this credit note in the register. It is not added to the Word document because the supplied master template does not contain a designated field. You can add or update the code later.</div></div></div>
- <div class="d-flex flex-wrap justify-content-end gap-2 mb-4"><a class="btn btn-outline-secondary" href="{{ url_for('tax_credit_notes') }}">Cancel</a><button class="btn btn-primary" type="submit" onclick="return confirm('Generate this credit note and retain the completed document in the CETTP register?');"><i class="bi bi-file-earmark-word me-1"></i>Generate and Retain Credit Note</button></div>
+ </div><div class="alert alert-info small mt-3 mb-0">The final credit note is retained and downloaded as PDF. The cancelled EFD verification code is included in the PDF where provided and remains searchable in the register.</div></div></div>
+ <div class="d-flex flex-wrap justify-content-end gap-2 mb-4"><a class="btn btn-outline-secondary" href="{{ url_for('tax_credit_notes') }}">Cancel</a><button class="btn btn-primary" type="submit" onclick="return confirm('Generate this credit note and retain the completed document in the CETTP register?');"><i class="bi bi-file-earmark-pdf me-1"></i>Generate and Retain PDF Credit Note</button></div>
 </form>
 {% endblock %}
 {% block scripts %}<script>
@@ -43,5 +51,23 @@ document.addEventListener('DOMContentLoaded', function () {
  }
  [net, vat].forEach(el => el.addEventListener('input', updateGross));
  updateGross();
+ const invoices = {{ invoice_options|tojson }};
+ const mode = document.getElementById('creditNoteMode');
+ const panel = document.getElementById('linkedInvoicePanel');
+ if(mode && mode.value==='linked'){panel.hidden=false;document.getElementById('credit_note_mode').value='linked';}
+ if(mode && mode.value==='manual'){panel.hidden=true;}
+ const search = document.getElementById('issuedInvoiceSearch');
+ const select = document.getElementById('source_efd_request_id');
+ const originalOptions = Array.from(select ? select.options : []).map(o => ({value:o.value,text:o.text}));
+ const setField = (name, value) => { const el=document.querySelector('[name="'+name+'"]'); if(el && value !== undefined && value !== null && value !== '') { el.value=value; el.dispatchEvent(new Event('input',{bubbles:true})); } };
+ const applyInvoice = () => { const inv=invoices.find(x=>String(x.id)===(select && select.value)); if(!inv)return;
+   setField('insured_name',inv.customer); setField('customer_tin',inv.tin); setField('vrn',inv.vrn); setField('reference',inv.reference_field);
+   setField('agent',inv.agent || 'As per original invoice'); setField('cover_type',inv.cover_type || 'As per original invoice');
+   setField('debit_note_no',inv.debit_note); setField('premium_description',inv.description); setField('net_amount',inv.net); setField('vat_amount',inv.vat);
+   setField('mobile_number',inv.mobile || 'Not provided on original invoice'); setField('country',inv.country || 'Tanzania'); updateGross();
+ };
+ if(mode){mode.addEventListener('change',()=>{const linked=mode.value==='linked';panel.hidden=!linked;document.getElementById('credit_note_mode').value=mode.value;if(!linked && select)select.value='';});}
+ if(select)select.addEventListener('change',applyInvoice);
+ if(search && select){search.addEventListener('input',()=>{const q=search.value.trim().toLowerCase();select.innerHTML='';const placeholder=document.createElement('option');placeholder.value='';placeholder.textContent='Choose an issued invoice';select.appendChild(placeholder);originalOptions.forEach(o=>{if(o.value && (!q || o.text.toLowerCase().includes(q))){const option=document.createElement('option');option.value=o.value;option.textContent=o.text;select.appendChild(option);}});select.value='';});}
 });
 </script>{% endblock %}

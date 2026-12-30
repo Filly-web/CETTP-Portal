@@ -137,6 +137,9 @@ class TaxCreditNote(db.Model):
     efd_code_updated_at = db.Column(db.DateTime)
     document_filename = db.Column(db.String(180), nullable=False)
     document_data = db.Column(db.LargeBinary, nullable=False)
+    # Optional source invoice link. NULL preserves standalone/manual credit notes.
+    source_efd_request_id = db.Column(db.Integer, nullable=True, index=True)
+    source_invoice_reference = db.Column(db.String(120), nullable=True, index=True)
     status = db.Column(db.String(20), nullable=False, default="Processed", index=True)
     created_by = db.Column(db.String(120), nullable=False)
     created_at = db.Column(db.DateTime, nullable=False, default=datetime.utcnow, index=True)
@@ -1638,6 +1641,9 @@ def dashboard():
     open_cases = Case.query.filter(Case.workflow_status != "Closed").count()
     awaiting_tra = Case.query.filter(Case.tra_status.in_(["Not Submitted", "Pending"])).count()
     closed = Case.query.filter_by(workflow_status="Closed").count()
+    efd_status_counts = {status: EFDInvoiceRequest.query.filter_by(status=status).count()
+                         for status in ("Pending", "Resubmitted", "Under Review", "Processing", "Completed", "Correction Requested", "Rejected")}
+    efd_pending_total = sum(efd_status_counts.get(x, 0) for x in ("Pending", "Resubmitted", "Under Review", "Processing", "Correction Requested"))
     recent = Case.query.order_by(Case.created_at.desc()).limit(8).all()
     # Default overdue threshold is configurable in Render using CETTP_OVERDUE_DAYS.
     try:
@@ -1652,6 +1658,7 @@ def dashboard():
     by_type = db.session.query(Case.case_type, func.count(Case.id)).group_by(Case.case_type).all()
     return render_template("dashboard.html", total=total, open_cases=open_cases, awaiting_tra=awaiting_tra,
                            closed=closed, recent=recent, by_status=by_status, by_type=by_type,
+                           efd_status_counts=efd_status_counts, efd_pending_total=efd_pending_total,
                            overdue_days=overdue_days, overdue_count=overdue_count, overdue_cases=overdue_cases, now_utc=datetime.utcnow())
 
 @app.route("/initiator")
@@ -2337,9 +2344,155 @@ def _build_credit_note_docx(data):
                     for run in paragraph.runs:
                         if run.font.highlight_color == WD_COLOR_INDEX.YELLOW:
                             run.font.highlight_color = None
+    # Add the original EFD invoice reference and cancellation verification code
+    # in a compact footer line because the retained master has no dedicated fields.
+    footer_details = []
+    if data.get("source_invoice_reference"):
+        footer_details.append(f"Original Invoice Reference: {data['source_invoice_reference']}")
+    if data.get("cancelled_efd_verification_code"):
+        footer_details.append(f"Cancelled EFD Verification Code: {data['cancelled_efd_verification_code']}")
+    if footer_details:
+        footer_para = doc.add_paragraph()
+        footer_para.paragraph_format.space_before = Pt(2)
+        footer_para.paragraph_format.space_after = Pt(0)
+        footer_run = footer_para.add_run(" | ".join(footer_details))
+        footer_run.font.size = Pt(7)
+
     output = BytesIO()
     doc.save(output)
     return output.getvalue()
+
+
+def _credit_note_issued_invoice_options():
+    """Return completed EFD invoices suitable for credit-note linkage."""
+    issued = (EFDInvoiceRequest.query
+              .filter(EFDInvoiceRequest.status == "Completed")
+              .filter(EFDInvoiceRequest.processed_file_data.isnot(None))
+              .order_by(EFDInvoiceRequest.created_at.desc()).all())
+    digital_map = {x.request_id: x for x in DigitalTaxInvoice.query.filter(
+        DigitalTaxInvoice.request_id.in_([r.id for r in issued])
+    ).all()} if issued else {}
+    extraction_map = {x.request_id: x for x in EFDInvoiceAmountExtraction.query.filter(
+        EFDInvoiceAmountExtraction.request_id.in_([r.id for r in issued])
+    ).all()} if issued else {}
+    prior_notes = {}
+    if issued:
+        for note in TaxCreditNote.query.filter(TaxCreditNote.source_efd_request_id.in_([r.id for r in issued])).all():
+            bucket = prior_notes.setdefault(note.source_efd_request_id, {"net": Decimal("0"), "vat": Decimal("0")})
+            bucket["net"] += abs(Decimal(str(note.net_amount or 0)))
+            bucket["vat"] += abs(Decimal(str(note.vat_amount or 0)))
+    extraction_dirty = False
+    result = []
+    for row in issued:
+        payload = {}
+        digital = digital_map.get(row.id)
+        if digital:
+            try: payload = json.loads(digital.invoice_data or "{}")
+            except (ValueError, TypeError): payload = {}
+        extracted = {}
+        extraction = extraction_map.get(row.id)
+        if extraction:
+            try: extracted = json.loads(extraction.amounts_json or "{}")
+            except (ValueError, TypeError): extracted = {}
+        elif (not digital and (row.original_filename or "").lower().endswith((".docx", ".doc"))
+              and row.original_file_data and (extraction is None or extraction.extraction_status == "review_required")):
+            try:
+                extracted = _extract_efd_invoice_amounts(row.original_file_data, row.original_filename)
+                extraction = _save_efd_amount_extraction(row, extracted)
+                extraction_map[row.id] = extraction
+                extraction_dirty = True
+            except Exception as exc:
+                logger.warning("Credit note source amount extraction failed for %s: %s", row.reference, exc)
+        net = payload.get("net_amount", extracted.get("net"))
+        vat = payload.get("vat_amount", extracted.get("vat"))
+        gross = payload.get("gross_amount", extracted.get("gross"))
+        try: net = str(Decimal(str(net))) if net not in (None, "") else ""
+        except (InvalidOperation, ValueError): net = ""
+        try: vat = str(Decimal(str(vat))) if vat not in (None, "") else ""
+        except (InvalidOperation, ValueError): vat = ""
+        try: gross = str(Decimal(str(gross))) if gross not in (None, "") else (str(Decimal(net)+Decimal(vat)) if net else "")
+        except (InvalidOperation, ValueError): gross = ""
+        prior = prior_notes.get(row.id, {"net": Decimal("0"), "vat": Decimal("0")})
+        original_net_value = Decimal(net) if net else None
+        original_vat_value = Decimal(vat) if vat else None
+        available_net = max(original_net_value - prior["net"], Decimal("0")) if original_net_value is not None else None
+        available_vat = max(original_vat_value - prior["vat"], Decimal("0")) if original_net_value is not None and original_vat_value is not None else None
+        available_gross = (available_net + available_vat) if available_net is not None and available_vat is not None else None
+        result.append({
+            "id": row.id, "reference": row.reference,
+            "invoice_number": row.invoice_number or payload.get("debit_note") or row.reference,
+            "customer": payload.get("insured_name") or row.supplier_name or "",
+            "tin": payload.get("customer_id") or row.supplier_tin or "",
+            "vrn": payload.get("vrn") or "",
+            "country": payload.get("country") or "Tanzania",
+            "mobile": payload.get("mobile_number") or "",
+            "reference_field": payload.get("reference") or row.reference,
+            "agent": payload.get("agent") or "",
+            "cover_type": payload.get("cover_type") or "",
+            "debit_note": payload.get("debit_note") or row.invoice_number or row.reference,
+            "description": payload.get("description") or row.purpose or "",
+            "net": str(available_net) if available_net is not None else "",
+            "vat": str(available_vat) if available_vat is not None else "0.00",
+            "gross": str(available_gross) if available_gross is not None else "",
+            "original_net": net, "original_vat": vat, "original_gross": gross,
+            "currency": row.currency or "TZS",
+            "invoice_date": row.invoice_date.isoformat() if row.invoice_date else "",
+            "requester": row.requester_name or row.requester_email,
+        })
+    if extraction_dirty:
+        try: db.session.commit()
+        except Exception:
+            db.session.rollback()
+            logger.exception("Unable to persist source invoice amount extraction during credit-note selection")
+    return result
+
+
+def _credit_note_pdf(docx_bytes, data):
+    """Convert the populated master to PDF; use a ReportLab fallback where LibreOffice is absent."""
+    import shutil, subprocess, tempfile
+    from pathlib import Path
+    office = shutil.which("libreoffice") or shutil.which("soffice")
+    if office:
+        with tempfile.TemporaryDirectory(prefix="cettp-credit-note-") as tmp:
+            src = Path(tmp) / "credit_note.docx"
+            src.write_bytes(docx_bytes)
+            try:
+                proc = subprocess.run([office, "--headless", "--convert-to", "pdf", "--outdir", tmp, str(src)],
+                                      stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=45)
+                output = Path(tmp) / "credit_note.pdf"
+                if proc.returncode == 0 and output.exists() and output.stat().st_size > 500:
+                    return output.read_bytes()
+            except (subprocess.SubprocessError, OSError):
+                logger.warning("LibreOffice conversion unavailable; using native PDF renderer", exc_info=True)
+    # Cloud fallback: produce a valid, searchable A4 final document from the same validated data.
+    from reportlab.lib.pagesizes import A4
+    from reportlab.lib import colors
+    from reportlab.lib.styles import getSampleStyleSheet, ParagraphStyle
+    from reportlab.lib.enums import TA_CENTER, TA_RIGHT
+    from reportlab.platypus import SimpleDocTemplate, Paragraph, Spacer, Table, TableStyle, KeepTogether
+    from reportlab.lib.units import mm
+    from xml.sax.saxutils import escape
+    out = BytesIO()
+    doc = SimpleDocTemplate(out, pagesize=A4, rightMargin=18*mm, leftMargin=18*mm, topMargin=17*mm, bottomMargin=17*mm)
+    styles = getSampleStyleSheet()
+    styles.add(ParagraphStyle(name="CNTitle", parent=styles["Title"], fontName="Helvetica-Bold", fontSize=16, leading=20, alignment=TA_CENTER, textColor=colors.HexColor("#17365D"), spaceAfter=4))
+    styles.add(ParagraphStyle(name="CNSub", parent=styles["Normal"], fontSize=8, leading=11, textColor=colors.HexColor("#526173"), alignment=TA_CENTER))
+    styles.add(ParagraphStyle(name="CNBody", parent=styles["BodyText"], fontSize=9, leading=13))
+    styles.add(ParagraphStyle(name="CNRight", parent=styles["BodyText"], fontSize=9, leading=13, alignment=TA_RIGHT))
+    money = lambda v: f"{abs(Decimal(str(v))):,.2f}"
+    story = [Paragraph("CREDIT NOTE", styles["CNTitle"]), Paragraph("BRITAM · TAX COMPLIANCE", styles["CNSub"]), Spacer(1, 8*mm)]
+    header = [[Paragraph(f"<b>Credit Note No.</b><br/>{escape(str(data['credit_note_no']))}", styles["CNBody"]), Paragraph(f"<b>Date</b><br/>{data['credit_note_date'].strftime('%d %B %Y')}", styles["CNBody"]), Paragraph(f"<b>Original Invoice</b><br/>{escape(str(data.get('source_invoice_reference') or 'Manual / standalone'))}", styles["CNBody"])]]
+    t = Table(header, colWidths=[58*mm, 48*mm, 68*mm]); t.setStyle(TableStyle([("BACKGROUND",(0,0),(-1,-1),colors.HexColor("#EEF3F8")),("BOX",(0,0),(-1,-1),0.6,colors.HexColor("#C9D4E0")),("INNERGRID",(0,0),(-1,-1),0.4,colors.HexColor("#D7E0EA")),("VALIGN",(0,0),(-1,-1),"TOP"),("LEFTPADDING",(0,0),(-1,-1),8),("RIGHTPADDING",(0,0),(-1,-1),8),("TOPPADDING",(0,0),(-1,-1),8),("BOTTOMPADDING",(0,0),(-1,-1),8)])); story += [t, Spacer(1,6*mm)]
+    customer = [["CUSTOMER / INSURED", "DETAILS"], ["Name", data["insured_name"]], ["Mobile", data["mobile_number"]], ["Country", data["country"]], ["TIN", data["customer_tin"]], ["VRN", data.get("vrn") or "—"], ["Agent", data["agent"]], ["Type of Cover", data["cover_type"]], ["Debit Note", data["debit_note_no"]]]
+    t = Table(customer, colWidths=[48*mm,126*mm]); t.setStyle(TableStyle([("BACKGROUND",(0,0),(-1,0),colors.HexColor("#17365D")),("TEXTCOLOR",(0,0),(-1,0),colors.white),("FONTNAME",(0,0),(-1,0),"Helvetica-Bold"),("FONTNAME",(0,1),(0,-1),"Helvetica-Bold"),("GRID",(0,0),(-1,-1),0.35,colors.HexColor("#D4DCE5")),("ROWBACKGROUNDS",(0,1),(-1,-1),[colors.white,colors.HexColor("#F7F9FC")]),("FONTSIZE",(0,0),(-1,-1),8),("VALIGN",(0,0),(-1,-1),"TOP"),("LEFTPADDING",(0,0),(-1,-1),7),("RIGHTPADDING",(0,0),(-1,-1),7),("TOPPADDING",(0,0),(-1,-1),6),("BOTTOMPADDING",(0,0),(-1,-1),6)])); story += [t, Spacer(1,6*mm)]
+    story += [Paragraph("CREDIT NOTE DETAILS", styles["Heading2"]), Paragraph(escape(data["premium_description"]), styles["CNBody"]), Spacer(1,3*mm), Paragraph("Reason: " + escape(data["cancellation_reason"]), styles["CNBody"]), Spacer(1,5*mm)]
+    amounts = [["Description", "Amount (TZS)"], ["Net credit", f"({money(data['net_amount'])})"], ["VAT credit", f"({money(data['vat_amount'])})"], ["TOTAL CREDIT", f"({money(data['gross_amount'])})"]]
+    t = Table(amounts, colWidths=[118*mm,56*mm]); t.setStyle(TableStyle([("BACKGROUND",(0,0),(-1,0),colors.HexColor("#17365D")),("TEXTCOLOR",(0,0),(-1,0),colors.white),("FONTNAME",(0,0),(-1,0),"Helvetica-Bold"),("ALIGN",(1,1),(1,-1),"RIGHT"),("FONTNAME",(0,-1),(-1,-1),"Helvetica-Bold"),("BACKGROUND",(0,-1),(-1,-1),colors.HexColor("#EEF3F8")),("GRID",(0,0),(-1,-1),0.35,colors.HexColor("#D4DCE5")),("FONTSIZE",(0,0),(-1,-1),9),("TOPPADDING",(0,0),(-1,-1),7),("BOTTOMPADDING",(0,0),(-1,-1),7)])); story += [t, Spacer(1,12*mm)]
+    story += [Paragraph(f"Prepared by: {escape(data['prepared_by'])}", styles["CNBody"]), Spacer(1,12*mm), Paragraph("______________________________<br/>Authorised Signature", styles["CNBody"])]
+    if data.get("cancelled_efd_verification_code"):
+        story += [Spacer(1,6*mm), Paragraph("Cancelled EFD Verification Code: " + escape(data["cancelled_efd_verification_code"]), styles["CNBody"])]
+    doc.build(story)
+    return out.getvalue()
 
 
 @app.route("/tax-credit-notes")
@@ -2353,7 +2506,8 @@ def tax_credit_notes():
         query = query.filter(or_(TaxCreditNote.credit_note_no.ilike(like),
                                  TaxCreditNote.insured_name.ilike(like),
                                  TaxCreditNote.customer_tin.ilike(like),
-                                 TaxCreditNote.cancelled_efd_verification_code.ilike(like)))
+                                 TaxCreditNote.cancelled_efd_verification_code.ilike(like),
+                                 TaxCreditNote.source_invoice_reference.ilike(like)))
     records = query.order_by(TaxCreditNote.credit_note_date.desc(), TaxCreditNote.id.desc()).limit(250).all()
     active_credit_notes = TaxCreditNote.query.filter(TaxCreditNote.status != "Deleted")
     total_count = active_credit_notes.count()
@@ -2370,6 +2524,26 @@ def tax_credit_note_new():
     if request.method == "POST":
         try:
             credit_note_no = request.form.get("credit_note_no", "").strip()
+            source_request_id_raw = request.form.get("source_efd_request_id", "").strip()
+            source_request_id = int(source_request_id_raw) if source_request_id_raw else None
+            if request.form.get("credit_note_mode") == "linked" and source_request_id is None:
+                raise ValueError("Select an issued invoice before creating an invoice-linked credit note, or switch to Manual / Standalone.")
+            source_invoice = None
+            source_payload = {}
+            source_amounts = {}
+            if source_request_id is not None:
+                source_invoice = EFDInvoiceRequest.query.filter_by(id=source_request_id, status="Completed").filter(EFDInvoiceRequest.processed_file_data.isnot(None)).first()
+                if source_invoice is None:
+                    raise ValueError("Select an already issued and completed EFD invoice from the invoice search list.")
+                source_digital = DigitalTaxInvoice.query.filter_by(request_id=source_invoice.id).first()
+                if source_digital:
+                    try: source_payload = json.loads(source_digital.invoice_data or "{}")
+                    except (ValueError, TypeError): source_payload = {}
+                else:
+                    source_extraction = EFDInvoiceAmountExtraction.query.filter_by(request_id=source_invoice.id).first()
+                    if source_extraction:
+                        try: source_amounts = json.loads(source_extraction.amounts_json or "{}")
+                        except (ValueError, TypeError): source_amounts = {}
             insured_name = request.form.get("insured_name", "").strip()
             mobile_number = request.form.get("mobile_number", "").strip()
             country = request.form.get("country", "Tanzania").strip() or "Tanzania"
@@ -2387,6 +2561,36 @@ def tax_credit_note_new():
             net_input = _amount(request.form.get("net_amount", ""))
             vat_input = _amount(request.form.get("vat_amount", "0"))
             exchange_rate = _amount(request.form.get("exchange_rate", "0"))
+            if source_invoice is not None:
+                # Invoice identity and customer details are always reloaded server-side;
+                # browser fields cannot redirect the credit note to a different invoice.
+                insured_name = source_payload.get("insured_name") or source_invoice.supplier_name or insured_name
+                customer_tin = source_payload.get("customer_id") or source_invoice.supplier_tin or customer_tin
+                vrn = source_payload.get("vrn") or vrn
+                reference = source_payload.get("reference") or source_invoice.reference
+                agent = source_payload.get("agent") or agent
+                cover_type = source_payload.get("cover_type") or cover_type or "As per original invoice"
+                debit_note_no = source_payload.get("debit_note") or source_invoice.invoice_number or source_invoice.reference
+                premium_description = source_payload.get("description") or source_invoice.purpose or premium_description
+                # The selected issued invoice supplies defaults. User-entered partial
+                # credits remain possible, but must not exceed the original invoice.
+                original_net_value = source_payload.get("net_amount", source_amounts.get("net"))
+                original_vat_value = source_payload.get("vat_amount", source_amounts.get("vat"))
+                prior_linked_notes = TaxCreditNote.query.filter_by(source_efd_request_id=source_invoice.id).all()
+                already_credited_net = sum((abs(Decimal(str(n.net_amount or 0))) for n in prior_linked_notes), Decimal("0"))
+                already_credited_vat = sum((abs(Decimal(str(n.vat_amount or 0))) for n in prior_linked_notes), Decimal("0"))
+                available_net = max(_amount(original_net_value) - already_credited_net, Decimal("0")) if original_net_value not in (None, "") else None
+                available_vat = max(_amount(original_vat_value) - already_credited_vat, Decimal("0")) if original_vat_value not in (None, "") else None
+                if not request.form.get("net_amount"):
+                    net_input = available_net if available_net is not None else Decimal("0")
+                if not request.form.get("vat_amount"):
+                    vat_input = available_vat if available_vat is not None else Decimal("0")
+            if source_invoice is not None and not mobile_number:
+                mobile_number = source_payload.get("mobile_number") or "Not provided on original invoice"
+            if source_invoice is not None and not agent:
+                agent = "As per original invoice"
+            if source_invoice is not None and not cover_type:
+                cover_type = "As per original invoice"
             if not credit_note_no or not insured_name or not mobile_number or not customer_tin or not agent or not cover_type or not debit_note_no or not premium_description or not cancellation_reason or not prepared_by:
                 raise ValueError("Complete all required credit note fields before generating the document.")
             field_limits = {
@@ -2402,6 +2606,11 @@ def tax_credit_note_new():
                 raise ValueError("The following field(s) exceed the permitted length: " + ", ".join(too_long))
             if net_input <= 0 or vat_input < 0 or exchange_rate < 0:
                 raise ValueError("Enter a positive net amount and non-negative VAT and exchange rate. Enter amounts as positive figures; CETTP prints them as negative credit values.")
+            if source_invoice is not None:
+                if available_net is not None and net_input > available_net:
+                    raise ValueError(f"The net credit exceeds the remaining available net balance on this invoice ({available_net:,.2f}).")
+                if available_vat is not None and vat_input > available_vat:
+                    raise ValueError(f"The VAT credit exceeds the remaining available VAT balance on this invoice ({available_vat:,.2f}).")
             if net_input == 0 and vat_input == 0:
                 raise ValueError("The credit note amount cannot be zero.")
             if TaxCreditNote.query.filter_by(credit_note_no=credit_note_no).first():
@@ -2419,9 +2628,12 @@ def tax_credit_note_new():
                 "exchange_rate": exchange_rate, "prepared_by": prepared_by,
                 "credit_note_date": note_date,
             }
-            document_data = _build_credit_note_docx(data)
+            data["source_invoice_reference"] = (source_payload.get("debit_note") or source_invoice.invoice_number or source_invoice.reference) if source_invoice else None
+            data["cancelled_efd_verification_code"] = cancelled_efd_code
+            document_docx = _build_credit_note_docx(data)
+            document_data = _credit_note_pdf(document_docx, data)
             filename_base = re.sub(r"[^A-Za-z0-9._-]+", "_", credit_note_no).strip("._-") or "Credit_Note"
-            filename = f"Britam_Credit_Note_{filename_base}.docx"
+            filename = f"Britam_Credit_Note_{filename_base}.pdf"
             item = TaxCreditNote(
                 credit_note_no=credit_note_no, insured_name=insured_name, mobile_number=mobile_number,
                 country=country, customer_tin=customer_tin, vrn=vrn or None, reference=reference or None,
@@ -2433,11 +2645,13 @@ def tax_credit_note_new():
                 efd_code_updated_by=_tax_actor_name() if cancelled_efd_code else None,
                 efd_code_updated_at=datetime.utcnow() if cancelled_efd_code else None,
                 document_filename=filename, document_data=document_data,
+                source_efd_request_id=source_invoice.id if source_invoice else None,
+                source_invoice_reference=(source_payload.get("debit_note") or source_invoice.invoice_number or source_invoice.reference) if source_invoice else None,
                 created_by=_tax_actor_name(), status="Processed")
             db.session.add(item)
             db.session.flush()
             db.session.add(TaxCreditNoteAudit(credit_note_id=item.id, actor=_tax_actor_name(),
-                action="Credit note generated", details=f"Generated {credit_note_no}; gross credit {gross_amount:,.2f}; cancelled EFD verification code {'captured' if cancelled_efd_code else 'pending'}"))
+                action="Credit note generated", details=f"Generated {credit_note_no}; gross credit {gross_amount:,.2f}; source invoice {item.source_invoice_reference or 'standalone/manual'}; cancelled EFD verification code {'captured' if cancelled_efd_code else 'pending'}"))
             db.session.commit()
             flash(f"Credit Note {credit_note_no} generated and retained in the Credit Note Register.", "success")
             return redirect(url_for("tax_credit_note_download", credit_note_id=item.id))
@@ -2449,6 +2663,7 @@ def tax_credit_note_new():
             logger.exception("Credit note generation failed")
             flash("The credit note could not be generated. No record was saved; check the template and entered information.", "danger")
     return render_template("tax_credit_note_form.html", today=date.today().isoformat(), actor=_tax_actor_name(),
+                           invoice_options=_credit_note_issued_invoice_options(),
                            form_data=(request.form if request.method == "POST" else {}))
 
 
@@ -2457,8 +2672,26 @@ def tax_credit_note_download(credit_note_id):
     if not _tax_required():
         return redirect(url_for("home"))
     item = TaxCreditNote.query.get_or_404(credit_note_id)
-    return send_file(BytesIO(item.document_data), mimetype="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-                     as_attachment=True, download_name=item.document_filename or f"Credit_Note_{item.id}.docx")
+    stored_name = item.document_filename or f"Credit_Note_{item.id}"
+    if stored_name.lower().endswith(".docx") or (item.document_data or b"")[:2] == b"PK":
+        legacy_data = {
+            "credit_note_no": item.credit_note_no, "insured_name": item.insured_name,
+            "mobile_number": item.mobile_number, "country": item.country or "Tanzania",
+            "customer_tin": item.customer_tin, "vrn": item.vrn or "",
+            "reference": item.reference or "", "agent": item.agent, "cover_type": item.cover_type,
+            "debit_note_no": item.debit_note_no, "premium_description": item.premium_description,
+            "cancellation_reason": item.cancellation_reason, "net_amount": item.net_amount,
+            "vat_amount": item.vat_amount, "gross_amount": item.gross_amount,
+            "exchange_rate": item.exchange_rate, "prepared_by": item.prepared_by,
+            "credit_note_date": item.credit_note_date,
+            "source_invoice_reference": item.source_invoice_reference,
+            "cancelled_efd_verification_code": item.cancelled_efd_verification_code,
+        }
+        pdf_data = _credit_note_pdf(item.document_data, legacy_data)
+        filename = re.sub(r"\.docx$", ".pdf", stored_name, flags=re.I)
+        return send_file(BytesIO(pdf_data), mimetype="application/pdf", as_attachment=True, download_name=filename)
+    return send_file(BytesIO(item.document_data), mimetype="application/pdf",
+                     as_attachment=True, download_name=stored_name if stored_name.lower().endswith(".pdf") else f"Credit_Note_{item.id}.pdf")
 
 
 @app.route("/tax-credit-notes/<int:credit_note_id>/delete", methods=["POST"])
@@ -4881,7 +5114,11 @@ def efd_request_my():
 @app.route("/efd-requests/workplace")
 def efd_request_workplace():
     if session.get("role") not in ("tax", "admin"): return redirect(url_for("home"))
-    rows=EFDInvoiceRequest.query.filter(EFDInvoiceRequest.status.notin_(["Deleted", "Draft"])).order_by(EFDInvoiceRequest.created_at.desc()).all()
+    pending_only = request.args.get("queue", "").lower() == "pending"
+    workplace_query = EFDInvoiceRequest.query.filter(EFDInvoiceRequest.status.notin_(["Deleted", "Draft", "Completed", "Rejected", "Cancelled"]))
+    if pending_only:
+        workplace_query = workplace_query.filter(EFDInvoiceRequest.status.in_(["Pending", "Resubmitted", "Under Review", "Processing", "Correction Requested"]))
+    rows=workplace_query.order_by(EFDInvoiceRequest.created_at.asc() if pending_only else EFDInvoiceRequest.created_at.desc()).all()
     digital_by_request = {}
     if rows:
         digital_rows = DigitalTaxInvoice.query.filter(
@@ -4926,7 +5163,7 @@ def efd_request_workplace():
         item.workplace_vat_amount = amounts.get("vat")
         item.workplace_gross_amount = amounts.get("gross")
         item.workplace_amount_review = amounts.get("review", False)
-    return render_template("efd_request_workplace.html", requests=rows)
+    return render_template("efd_request_workplace.html", requests=rows, pending_only=pending_only)
 
 
 @app.route("/efd-requests/<int:request_id>/start-review", methods=["POST"])
@@ -5086,6 +5323,10 @@ def efd_request_delete(request_id):
     item = EFDInvoiceRequest.query.get_or_404(request_id)
     request_ref = item.reference
     request_pk = item.id
+    linked_credit_note = TaxCreditNote.query.filter_by(source_efd_request_id=request_pk).first()
+    if linked_credit_note:
+        flash(f"This invoice cannot be deleted because it is referenced by credit note {linked_credit_note.credit_note_no}. Preserve the original invoice and its linked financial audit trail.", "danger")
+        return redirect(url_for("efd_request_detail", request_id=request_pk))
     try:
         # Remove all application-level records directly tied to this request.
         EFDRequestAudit.query.filter_by(request_id=request_pk).delete(synchronize_session=False)
@@ -8693,6 +8934,17 @@ def _ensure_cettp_schema():
                 "Refusing automatic table creation; verify DATABASE_URL before deployment."
             )
         db.create_all()  # SQLAlchemy checkfirst creates missing tables only.
+        # V3.12.74 additive credit-note invoice linkage; NULL keeps standalone notes unchanged.
+        if "tax_credit_notes" in set(inspect(db.engine).get_table_names()):
+            credit_cols = {column["name"] for column in inspect(db.engine).get_columns("tax_credit_notes")}
+            with db.engine.begin() as conn:
+                if "source_efd_request_id" not in credit_cols:
+                    conn.execute(text("ALTER TABLE tax_credit_notes ADD COLUMN source_efd_request_id INTEGER NULL"))
+                if "source_invoice_reference" not in credit_cols:
+                    conn.execute(text("ALTER TABLE tax_credit_notes ADD COLUMN source_invoice_reference VARCHAR(120) NULL"))
+                conn.execute(text("CREATE INDEX IF NOT EXISTS ix_tax_credit_notes_source_efd_request_id ON tax_credit_notes (source_efd_request_id)"))
+                conn.execute(text("CREATE INDEX IF NOT EXISTS ix_tax_credit_notes_source_invoice_reference ON tax_credit_notes (source_invoice_reference)"))
+            logger.info("Verified additive credit-note source invoice columns and indexes")
         # V3.12.60 compatibility repair: older production databases may have
         # efd_invoice_requests but predate the verified_at model column.
         # Add it before any request query can select the mapped column. This is

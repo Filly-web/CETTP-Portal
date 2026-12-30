@@ -1,6 +1,6 @@
 {% extends 'base.html' %}{% block title %}EFD Request {{ item.reference }}{% endblock %}{% block content %}
 <div class="container-fluid py-3">
-<div class="d-flex justify-content-between align-items-center"><h2>{{ item.reference }}</h2><span class="badge bg-primary fs-6">{{ item.status }}</span></div>
+<div class="d-flex justify-content-between align-items-center flex-wrap gap-2"><div class="d-flex align-items-center gap-2"><h2 class="mb-0">{{ item.reference }}</h2><span class="badge bg-primary fs-6">{{ item.status }}</span></div>{% if current_role in ['tax', 'admin'] %}<a class="btn btn-warning" href="{{ url_for('efd_request_workplace', queue='pending') }}"><i class="bi bi-arrow-left-circle me-1"></i>Back to Pending EFD Requests</a>{% endif %}</div>
 <div class="row g-3 mt-1">
 <div class="col-lg-6"><div class="card"><div class="card-body"><h5>Invoice</h5>
 <dl class="row">{% if digital_invoice %}<dt class="col-sm-4">Invoice Type</dt><dd class="col-sm-8">Digital Tax Invoice</dd><dt class="col-sm-4">VAT Rate</dt><dd class="col-sm-8">{{ digital_invoice.vat_rate }}%</dd>{% endif %}<dt class="col-sm-4">Customer Name</dt><dd class="col-sm-8">{{ item.supplier_name }}</dd><dt class="col-sm-4">Invoice Description</dt><dd class="col-sm-8">{{ item.purpose or '—' }}</dd><dt class="col-sm-4">Requester</dt><dd class="col-sm-8">{{ item.requester_name }} / {{ item.requester_email }}</dd><dt class="col-sm-4">Submitted</dt><dd class="col-sm-8">{{ item.created_at.strftime('%d %b %Y %H:%M') }}</dd></dl>

@@ -188,3 +188,12 @@ After deploying, use **Email Settings & Logs** in CETTP to send a test email to 
 
 ## Release V3.12.61
 See `RELEASE_NOTES_V3_12_61.md` for manual invoice EFD QR generation and processed filename behaviour.
+
+## V3.12.74 — Invoice-linked credit notes and EFD queue improvements
+
+- The Tax Compliance Credit Note tool now supports both invoice-linked credit notes and the existing manual/standalone workflow. The invoice selector searches completed EFD requests with retained processed invoice files and automatically populates customer, TIN, invoice/debit-note reference, description and available amount details.
+- Credit notes retain the originating EFD request ID and invoice reference. Prior linked credit notes, including soft-deleted notes, are included in the remaining-credit calculation so cumulative credits cannot exceed the original invoice's available net/VAT balances when those amounts are available. Permanent deletion of a source EFD invoice is blocked while a linked credit note exists.
+- New final credit notes are stored and downloaded as PDF. The populated supplied Word master is converted to PDF with LibreOffice where available; a native ReportLab A4 renderer is used on hosts without LibreOffice. Historical Word documents remain stored unchanged but are served as PDF when downloaded.
+- The EFD Tax Compliance workplace provides a Pending Requests Only queue and a Show All Requests action. The pending queue includes Pending, Resubmitted, Under Review, Processing and Correction Requested requests, ordered oldest first.
+- The main Tax Compliance dashboard now includes EFD status counts and a direct link to the pending queue, alongside the existing cancellation/endorsement reporting.
+- Schema additions are limited to nullable source-invoice reference columns on `tax_credit_notes`; see `migrations/V3_12_74_credit_note_invoice_linkage.sql`. No existing shared records are reset, deleted or rewritten.
