@@ -53,3 +53,22 @@ See `README_V3_0_0_VAT_CONTROL_ACCOUNT.md` for the VAT Control Account workflow 
 - After deployment, open the previously submitted pending manual EFD request and process it without asking the Initiator to upload the invoice again.
 - Confirm the processed download contains the original invoice content plus the TRA verification details and QR image. Confirm the Initiator receives the exact saved processed DOCX attachment.
 - If processing still fails, check the Render application log for the detailed DOCX package/parser diagnostic. Do not delete or replace the original request; retain it for investigation.
+
+
+## V3.12.78 credit note conversion and source amount extraction fix
+
+This release fixes two independent Python import errors and makes the LibreOffice runtime dependency explicit.
+
+- `subprocess` and `tempfile` are imported at application module scope. This fixes source invoice amount extraction failures that reported `name 'subprocess' is not defined` or `name 'tempfile' is not defined`.
+- The original Britam DOCX template, including its existing layout, signature and stamp, remains the source document. The application still converts that populated original template to PDF; it does not generate a redesigned credit note fallback.
+- A `Dockerfile` is included to provide a reproducible Render runtime with LibreOffice Writer installed.
+
+### Recommended Render deployment for reliable LibreOffice availability
+
+1. Back up the production database and deploy this ZIP's contents to the existing CETTP repository/service. Do not create a new database or change `DATABASE_URL`.
+2. In Render, open the existing CETTP Web Service **Settings → Build & Deploy → Runtime** and change the runtime to **Docker** so Render builds from the included `Dockerfile`. Keep the same service, repository, branch, environment variables, and database attachment.
+3. Deploy. The Docker image installs `libreoffice-writer` and the Python requirements. The start command is provided by the Dockerfile; do not override it with a different command.
+4. Check deployment logs for successful image build and service startup. In the running service, verify `libreoffice` is available before testing credit note generation.
+5. Test one credit note using a non-critical case first. Confirm the generated PDF retains the approved Britam template, signature and stamp. Also check Render logs to confirm source invoice amount extraction no longer reports missing `subprocess` or `tempfile`.
+
+The existing `apt.txt` is retained for native-runtime deployments, but because LibreOffice was not available in the reported production runtime, the included Dockerfile is the deterministic option. Switching the existing service runtime preserves the service identity and configured environment, but requires a new Docker-based deployment. No database migration is included.
