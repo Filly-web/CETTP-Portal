@@ -2199,7 +2199,6 @@ def _build_credit_note_docx(data):
     """Fill the retained, user-supplied Britam credit note master without rebuilding its layout."""
     from docx import Document
     from docx.enum.text import WD_COLOR_INDEX
-    from docx.enum.section import WD_SECTION
     from pathlib import Path
     template_path = Path(app.root_path) / "templates" / "credit_note_template.docx"
     if not template_path.exists():
@@ -2328,8 +2327,10 @@ def _build_credit_note_docx(data):
                     run.font.highlight_color = None
 
     # The supplied master contains a trailing empty new-page section. Keep its
-    # header/layout definition but make it continuous so generated notes remain one page.
+    # original header/footer and page layout, but make this empty trailing section
+    # continuous so the populated approved form remains on its intended single page.
     if len(doc.sections) > 1:
+        from docx.enum.section import WD_SECTION
         doc.sections[-1].start_type = WD_SECTION.CONTINUOUS
 
     # Remove any remaining yellow field highlighting from the completed document.
@@ -2344,20 +2345,6 @@ def _build_credit_note_docx(data):
                     for run in paragraph.runs:
                         if run.font.highlight_color == WD_COLOR_INDEX.YELLOW:
                             run.font.highlight_color = None
-    # Add the original EFD invoice reference and cancellation verification code
-    # in a compact footer line because the retained master has no dedicated fields.
-    footer_details = []
-    if data.get("source_invoice_reference"):
-        footer_details.append(f"Original Invoice Reference: {data['source_invoice_reference']}")
-    if data.get("cancelled_efd_verification_code"):
-        footer_details.append(f"Cancelled EFD Verification Code: {data['cancelled_efd_verification_code']}")
-    if footer_details:
-        footer_para = doc.add_paragraph()
-        footer_para.paragraph_format.space_before = Pt(2)
-        footer_para.paragraph_format.space_after = Pt(0)
-        footer_run = footer_para.add_run(" | ".join(footer_details))
-        footer_run.font.size = Pt(7)
-
     output = BytesIO()
     doc.save(output)
     return output.getvalue()
@@ -2448,51 +2435,38 @@ def _credit_note_issued_invoice_options():
 
 
 def _credit_note_pdf(docx_bytes, data):
-    """Convert the populated master to PDF; use a ReportLab fallback where LibreOffice is absent."""
+    """Convert the populated original Britam master to PDF without redesigning it.
+
+    The original master contains the approved Britam branding, signature and stamp.
+    A generic PDF fallback would discard those official elements, so fail safely
+    when LibreOffice is unavailable rather than issue an altered credit note.
+    """
     import shutil, subprocess, tempfile
     from pathlib import Path
     office = shutil.which("libreoffice") or shutil.which("soffice")
-    if office:
-        with tempfile.TemporaryDirectory(prefix="cettp-credit-note-") as tmp:
-            src = Path(tmp) / "credit_note.docx"
-            src.write_bytes(docx_bytes)
-            try:
-                proc = subprocess.run([office, "--headless", "--convert-to", "pdf", "--outdir", tmp, str(src)],
-                                      stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=45)
-                output = Path(tmp) / "credit_note.pdf"
-                if proc.returncode == 0 and output.exists() and output.stat().st_size > 500:
-                    return output.read_bytes()
-            except (subprocess.SubprocessError, OSError):
-                logger.warning("LibreOffice conversion unavailable; using native PDF renderer", exc_info=True)
-    # Cloud fallback: produce a valid, searchable A4 final document from the same validated data.
-    from reportlab.lib.pagesizes import A4
-    from reportlab.lib import colors
-    from reportlab.lib.styles import getSampleStyleSheet, ParagraphStyle
-    from reportlab.lib.enums import TA_CENTER, TA_RIGHT
-    from reportlab.platypus import SimpleDocTemplate, Paragraph, Spacer, Table, TableStyle, KeepTogether
-    from reportlab.lib.units import mm
-    from xml.sax.saxutils import escape
-    out = BytesIO()
-    doc = SimpleDocTemplate(out, pagesize=A4, rightMargin=18*mm, leftMargin=18*mm, topMargin=17*mm, bottomMargin=17*mm)
-    styles = getSampleStyleSheet()
-    styles.add(ParagraphStyle(name="CNTitle", parent=styles["Title"], fontName="Helvetica-Bold", fontSize=16, leading=20, alignment=TA_CENTER, textColor=colors.HexColor("#17365D"), spaceAfter=4))
-    styles.add(ParagraphStyle(name="CNSub", parent=styles["Normal"], fontSize=8, leading=11, textColor=colors.HexColor("#526173"), alignment=TA_CENTER))
-    styles.add(ParagraphStyle(name="CNBody", parent=styles["BodyText"], fontSize=9, leading=13))
-    styles.add(ParagraphStyle(name="CNRight", parent=styles["BodyText"], fontSize=9, leading=13, alignment=TA_RIGHT))
-    money = lambda v: f"{abs(Decimal(str(v))):,.2f}"
-    story = [Paragraph("CREDIT NOTE", styles["CNTitle"]), Paragraph("BRITAM · TAX COMPLIANCE", styles["CNSub"]), Spacer(1, 8*mm)]
-    header = [[Paragraph(f"<b>Credit Note No.</b><br/>{escape(str(data['credit_note_no']))}", styles["CNBody"]), Paragraph(f"<b>Date</b><br/>{data['credit_note_date'].strftime('%d %B %Y')}", styles["CNBody"]), Paragraph(f"<b>Original Invoice</b><br/>{escape(str(data.get('source_invoice_reference') or 'Manual / standalone'))}", styles["CNBody"])]]
-    t = Table(header, colWidths=[58*mm, 48*mm, 68*mm]); t.setStyle(TableStyle([("BACKGROUND",(0,0),(-1,-1),colors.HexColor("#EEF3F8")),("BOX",(0,0),(-1,-1),0.6,colors.HexColor("#C9D4E0")),("INNERGRID",(0,0),(-1,-1),0.4,colors.HexColor("#D7E0EA")),("VALIGN",(0,0),(-1,-1),"TOP"),("LEFTPADDING",(0,0),(-1,-1),8),("RIGHTPADDING",(0,0),(-1,-1),8),("TOPPADDING",(0,0),(-1,-1),8),("BOTTOMPADDING",(0,0),(-1,-1),8)])); story += [t, Spacer(1,6*mm)]
-    customer = [["CUSTOMER / INSURED", "DETAILS"], ["Name", data["insured_name"]], ["Mobile", data["mobile_number"]], ["Country", data["country"]], ["TIN", data["customer_tin"]], ["VRN", data.get("vrn") or "—"], ["Agent", data["agent"]], ["Type of Cover", data["cover_type"]], ["Debit Note", data["debit_note_no"]]]
-    t = Table(customer, colWidths=[48*mm,126*mm]); t.setStyle(TableStyle([("BACKGROUND",(0,0),(-1,0),colors.HexColor("#17365D")),("TEXTCOLOR",(0,0),(-1,0),colors.white),("FONTNAME",(0,0),(-1,0),"Helvetica-Bold"),("FONTNAME",(0,1),(0,-1),"Helvetica-Bold"),("GRID",(0,0),(-1,-1),0.35,colors.HexColor("#D4DCE5")),("ROWBACKGROUNDS",(0,1),(-1,-1),[colors.white,colors.HexColor("#F7F9FC")]),("FONTSIZE",(0,0),(-1,-1),8),("VALIGN",(0,0),(-1,-1),"TOP"),("LEFTPADDING",(0,0),(-1,-1),7),("RIGHTPADDING",(0,0),(-1,-1),7),("TOPPADDING",(0,0),(-1,-1),6),("BOTTOMPADDING",(0,0),(-1,-1),6)])); story += [t, Spacer(1,6*mm)]
-    story += [Paragraph("CREDIT NOTE DETAILS", styles["Heading2"]), Paragraph(escape(data["premium_description"]), styles["CNBody"]), Spacer(1,3*mm), Paragraph("Reason: " + escape(data["cancellation_reason"]), styles["CNBody"]), Spacer(1,5*mm)]
-    amounts = [["Description", "Amount (TZS)"], ["Net credit", f"({money(data['net_amount'])})"], ["VAT credit", f"({money(data['vat_amount'])})"], ["TOTAL CREDIT", f"({money(data['gross_amount'])})"]]
-    t = Table(amounts, colWidths=[118*mm,56*mm]); t.setStyle(TableStyle([("BACKGROUND",(0,0),(-1,0),colors.HexColor("#17365D")),("TEXTCOLOR",(0,0),(-1,0),colors.white),("FONTNAME",(0,0),(-1,0),"Helvetica-Bold"),("ALIGN",(1,1),(1,-1),"RIGHT"),("FONTNAME",(0,-1),(-1,-1),"Helvetica-Bold"),("BACKGROUND",(0,-1),(-1,-1),colors.HexColor("#EEF3F8")),("GRID",(0,0),(-1,-1),0.35,colors.HexColor("#D4DCE5")),("FONTSIZE",(0,0),(-1,-1),9),("TOPPADDING",(0,0),(-1,-1),7),("BOTTOMPADDING",(0,0),(-1,-1),7)])); story += [t, Spacer(1,12*mm)]
-    story += [Paragraph(f"Prepared by: {escape(data['prepared_by'])}", styles["CNBody"]), Spacer(1,12*mm), Paragraph("______________________________<br/>Authorised Signature", styles["CNBody"])]
-    if data.get("cancelled_efd_verification_code"):
-        story += [Spacer(1,6*mm), Paragraph("Cancelled EFD Verification Code: " + escape(data["cancelled_efd_verification_code"]), styles["CNBody"])]
-    doc.build(story)
-    return out.getvalue()
+    if not office:
+        raise RuntimeError(
+            "The original Britam credit note template cannot be converted because "
+            "LibreOffice is unavailable. Install the LibreOffice Writer package "
+            "on the hosting service; no redesigned credit note has been generated."
+        )
+    with tempfile.TemporaryDirectory(prefix="cettp-credit-note-") as tmp:
+        src = Path(tmp) / "credit_note.docx"
+        src.write_bytes(docx_bytes)
+        try:
+            proc = subprocess.run(
+                [office, "-env:UserInstallation=file://" + str(Path(tmp) / "lo-profile"),
+                 "--headless", "--convert-to", "pdf", "--outdir", tmp, str(src)],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=90
+            )
+        except (subprocess.SubprocessError, OSError) as exc:
+            raise RuntimeError("Unable to convert the original Britam credit note template to PDF.") from exc
+        output = Path(tmp) / "credit_note.pdf"
+        if proc.returncode != 0 or not output.exists() or output.stat().st_size < 500:
+            details = (proc.stderr or proc.stdout or b"").decode("utf-8", "replace")[-1200:]
+            logger.error("Britam credit note PDF conversion failed: %s", details)
+            raise RuntimeError("The original Britam credit note could not be converted to PDF. No altered document was issued.")
+        return output.read_bytes()
 
 
 @app.route("/tax-credit-notes")
