@@ -6914,7 +6914,7 @@ def tax_vat_control_export():
 
 @app.route("/health")
 def health():
-    return jsonify(status="ok", application="CETTP Tax Compliance & Cancellation Tracking Portal", version="3.12.0-intelligent-carryforward-reconciliation")
+    return jsonify(status="ok", application="CETTP Tax Compliance & Cancellation Tracking Portal", version="1.0")
 
 
 
