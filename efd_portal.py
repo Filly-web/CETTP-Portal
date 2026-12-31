@@ -480,8 +480,8 @@ def history():
 
 @efd_bp.route("/history/<int:record_id>/delete", methods=["POST"])
 def delete_history_record(record_id):
-    # Processing-history cleanup is restricted to Tax Compliance and Admin.
-    if session.get("role") not in ("tax", "admin"):
+    # Processing-history cleanup is restricted to Administrators.
+    if not session.get("is_admin"):
         abort(403)
     try:
         with get_db() as conn:

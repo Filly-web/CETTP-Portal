@@ -1182,7 +1182,7 @@ def _notification_is_read(notification_id, actor_name=None):
 
 @app.route("/tax-email", methods=["GET"])
 def tax_email_settings():
-    if not _tax_required(): return redirect(url_for("home"))
+    _admin_required()
     logs = PortalEmailLog.query.order_by(PortalEmailLog.created_at.desc(), PortalEmailLog.id.desc()).limit(100).all()
     return render_template("tax_email_settings.html", email_logs=logs,
         smtp_host=(os.environ.get("SMTP_HOST", "smtp.gmail.com") if "yahoo" not in os.environ.get("SMTP_HOST", "smtp.gmail.com").lower() else "smtp.gmail.com"),
@@ -1195,7 +1195,7 @@ def tax_email_settings():
 
 @app.route("/tax-email/test", methods=["POST"])
 def tax_email_test():
-    if not _tax_required(): return redirect(url_for("home"))
+    _admin_required()
     target = request.form.get("test_recipient", "").strip()
     if not target:
         target = os.environ.get("CETTP_EMAIL_TEST_TO", "").strip() or os.environ.get("CETTP_TAX_COMPLIANCE_EMAIL", "").strip()
@@ -1893,8 +1893,7 @@ def cases():
 
 @app.route("/cases/<int:case_id>/delete", methods=["POST"])
 def delete_case(case_id):
-    # Destructive actions are restricted to Tax Compliance and require a CSRF-protected POST.
-    if not _tax_required(): return redirect(url_for("home"))
+    _admin_required()
     case = Case.query.get_or_404(case_id)
     reference = case.reference
     # Remove linked tracker rows as well, so the deleted action cannot remain as stale tracking.
@@ -2011,8 +2010,7 @@ def download_case_attachment(case_id, attachment_id):
 
 @app.route("/cases/<int:case_id>/attachments/<int:attachment_id>/delete", methods=["POST"])
 def delete_case_attachment(case_id, attachment_id):
-    if not _tax_required():
-        return redirect(url_for("home"))
+    _admin_required()
     case = Case.query.get_or_404(case_id)
     attachment = CaseAttachment.query.filter_by(id=attachment_id, case_id=case.id, active=True).first_or_404()
     # Soft-delete so document metadata and the action remain auditable; binary is retained for audit recovery.
@@ -2711,6 +2709,7 @@ def tax_credit_note_download(credit_note_id):
 
 @app.route("/tax-credit-notes/<int:credit_note_id>/delete", methods=["POST"])
 def tax_credit_note_delete(credit_note_id):
+    _admin_required()
     """Soft-delete a credit note while preserving its document and audit history."""
     if not _tax_required():
         return redirect(url_for("home"))
@@ -2848,8 +2847,7 @@ def reconciliation_template(kind):
 
 @app.route("/reconciliation/<int:item_id>/delete", methods=["POST"])
 def reconciliation_delete(item_id):
-    if not _tax_required():
-        return redirect(url_for("home"))
+    _admin_required()
     item = ReconciliationItem.query.get_or_404(item_id)
     kind = item.tax_type
     db.session.delete(item); db.session.commit()
@@ -3403,6 +3401,7 @@ def efd_compliance_upload():
 
 @app.route("/efd-compliance/batch/<int:batch_id>/delete", methods=["POST"])
 def efd_compliance_delete_batch(batch_id):
+    _admin_required()
     # Both Tax Compliance and CETTP Admin can remove an uploaded report.
     # Initiators and other roles are denied server-side, regardless of UI.
     if session.get("role") not in ("tax", "admin"):
@@ -3607,7 +3606,7 @@ def vat_reconciliation_import():
 
 @app.route("/vat-reconciliation/batch/<int:batch_id>/delete", methods=["POST"])
 def vat_reconciliation_delete_batch(batch_id):
-    if not _tax_required(): return redirect(url_for("home"))
+    _admin_required()
     batch=VATReconBatch.query.get_or_404(batch_id); period=batch.period
     db.session.delete(batch); db.session.commit()
     flash("Selected VAT source batch and its imported rows were deleted. Other source batches and existing VAT control-account records were retained.", "success")
@@ -3912,6 +3911,7 @@ def wht_tin_master_clear_imported():
 
 @app.route('/wht-tin/master/batch/<int:batch_id>/delete', methods=['POST'])
 def wht_tin_master_batch_delete(batch_id):
+    _admin_required()
     if not _tax_required(): return redirect(url_for('home'))
     batch=SupplierTINImportBatch.query.get_or_404(batch_id)
     try:
@@ -3926,6 +3926,7 @@ def wht_tin_master_batch_delete(batch_id):
 
 @app.route('/wht-tin/batch/<int:batch_id>/delete', methods=['POST'])
 def wht_tin_batch_delete(batch_id):
+    _admin_required()
     if not _tax_required(): return redirect(url_for('home'))
     batch=WHTTINBatch.query.get_or_404(batch_id)
     db.session.delete(batch); db.session.commit(); flash(f'Ledger upload {batch.filename} deleted, including its ledger rows.', 'success')
@@ -4185,7 +4186,7 @@ def cancellation_tracker_upload():
 
 @app.route("/cancellation-tracker/<int:item_id>/delete", methods=["POST"])
 def cancellation_tracker_delete(item_id):
-    if not _tax_required(): return redirect(url_for("home"))
+    _admin_required()
     row = CancellationTrack.query.get_or_404(item_id)
     period = next((u.period for u in RegisterUpload.query.filter_by(upload_batch=row.upload_batch).all()), "")
     db.session.delete(row)
@@ -4195,6 +4196,7 @@ def cancellation_tracker_delete(item_id):
 
 @app.route("/cancellation-tracker/batch/<int:upload_id>/delete", methods=["POST"])
 def cancellation_tracker_delete_batch(upload_id):
+    _admin_required()
     """Delete one Premium Register upload and its tracker rows atomically.
 
     Deliberately retain Case records: a tracker row may point to a case that is
@@ -5340,10 +5342,8 @@ def efd_request_reject(request_id):
 
 @app.route("/efd-requests/<int:request_id>/delete", methods=["POST"])
 def efd_request_delete(request_id):
-    # Tax Compliance and Admin may permanently purge a request, including
-    # completed requests. Initiators are denied server-side regardless of UI.
-    if session.get("role") not in ("tax", "admin"):
-        abort(403)
+    _admin_required()
+    # Administrator-only destructive action; linked financial/audit references remain protected.
     item = EFDInvoiceRequest.query.get_or_404(request_id)
     request_ref = item.reference
     request_pk = item.id
@@ -5883,6 +5883,7 @@ def tax_deadline_edit(deadline_id):
 
 @app.route("/tax-calendar/<int:deadline_id>/delete", methods=["POST"])
 def tax_deadline_delete(deadline_id):
+    _admin_required()
     if not _tax_calendar_required():
         return redirect(url_for("home"))
     item = TaxDeadline.query.get_or_404(deadline_id)
@@ -5992,7 +5993,12 @@ def _investment_wht_send_email(item, event_key, event_date, subject, body):
 @app.route("/tax-investment-wht")
 def tax_investment_wht():
     if not _tax_required(): return redirect(url_for("home"))
-    rows = InvestmentWHT.query.order_by(InvestmentWHT.maturity_date.asc(), InvestmentWHT.bank_name.asc()).all()
+    all_rows = InvestmentWHT.query.order_by(InvestmentWHT.maturity_date.asc(), InvestmentWHT.bank_name.asc()).all()
+    maturity_years = sorted({x.maturity_date.year for x in all_rows}, reverse=True)
+    selected_year_raw = request.args.get("year", "all").strip().lower()
+    selected_year = int(selected_year_raw) if selected_year_raw.isdigit() and int(selected_year_raw) in maturity_years else "all"
+    rows = [x for x in all_rows if selected_year == "all" or x.maturity_date.year == selected_year]
+    year_counts = {year: sum(1 for x in all_rows if x.maturity_date.year == year) for year in maturity_years}
     batches = InvestmentWHTBatch.query.order_by(InvestmentWHTBatch.uploaded_at.desc(), InvestmentWHTBatch.id.desc()).all()
     today = _investment_local_today()
     upcoming = [x for x in rows if today <= x.maturity_date <= today + timedelta(days=30)]
@@ -6002,7 +6008,8 @@ def tax_investment_wht():
     total_outstanding = sum((x.outstanding_wht for x in rows), Decimal("0.00"))
     return render_template("tax_investment_wht.html", investments=rows, batches=batches, upcoming_count=len(upcoming),
         matured_outstanding_count=len(matured_outstanding), total_expected=total_expected,
-        total_actual=total_actual, total_outstanding=total_outstanding, today=today)
+        total_actual=total_actual, total_outstanding=total_outstanding, today=today,
+        maturity_years=maturity_years, year_counts=year_counts, selected_year=selected_year)
 
 
 @app.route("/tax-investment-wht/template.xlsx")
@@ -6143,7 +6150,7 @@ def tax_investment_wht_edit(investment_id):
 
 @app.route("/tax-investment-wht/<int:investment_id>/delete", methods=["POST"])
 def tax_investment_wht_delete(investment_id):
-    if not _tax_required(): return redirect(url_for("home"))
+    _admin_required()
     item = InvestmentWHT.query.get_or_404(investment_id)
     try:
         InvestmentWHTEmailLog.query.filter_by(investment_id=item.id).delete(synchronize_session=False)
@@ -6160,7 +6167,7 @@ def tax_investment_wht_delete(investment_id):
 
 @app.route("/tax-investment-wht/batch/<int:batch_id>/delete", methods=["POST"])
 def tax_investment_wht_delete_batch(batch_id):
-    if not _tax_required(): return redirect(url_for("home"))
+    _admin_required()
     batch = InvestmentWHTBatch.query.get_or_404(batch_id)
     try:
         batch_items = InvestmentWHT.query.filter_by(batch_id=batch.id).all()
@@ -6568,8 +6575,7 @@ def tax_vat_control_upload():
 
 @app.route("/tax-vat-control/upload/<int:upload_id>/delete", methods=["POST"])
 def tax_vat_control_delete_upload(upload_id):
-    if not _tax_required():
-        return redirect(url_for("home"))
+    _admin_required()
     upload = VatLedgerUpload.query.get_or_404(upload_id)
     # Explicitly remove only rows belonging to this imported workbook; VAT returns and manual movements are retained.
     entry_count = VatLedgerEntry.query.filter_by(upload_id=upload.id).count()
@@ -6643,7 +6649,7 @@ def tax_vat_control_add_movement():
 
 @app.route("/tax-vat-control/movement/<int:movement_id>/delete", methods=["POST"])
 def tax_vat_control_delete_movement(movement_id):
-    if not _tax_required(): return redirect(url_for("home"))
+    _admin_required()
     item = VatManualMovement.query.get_or_404(movement_id)
     period = item.tax_period
     db.session.add(VatAuditLog(actor=_vat_actor_name(), action="Manual VAT movement deleted", record_type="manual_movement", record_id=item.id, details=f"Deleted {item.category} TZS {item.amount} for {period}; reference {item.reference or 'not provided'}."))

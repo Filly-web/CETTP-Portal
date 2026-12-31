@@ -32,5 +32,5 @@
 
 {% elif current_role == 'tax' and item.status == 'Correction Requested' and not session.get('is_admin') %}<div class="alert alert-warning">Awaiting administrator reprocessing.</div>
 {% endif %}
-{% if session.get('role') in ['admin', 'tax'] %}<hr><h6 class="text-danger">Delete invoice</h6><form method="post" action="{{ url_for('efd_request_delete',request_id=item.id) }}" onsubmit="return confirm('PERMANENTLY DELETE {{ item.reference }} for {{ item.supplier_name }}, including original and processed invoice files and associated EFD records? This action cannot be undone.');"><input type="hidden" name="csrf_token" value="{{ csrf_token() }}"><button class="btn btn-danger" type="submit">Permanently Delete Invoice</button></form>{% endif %}
+{% if session.get('is_admin') %}<hr><h6 class="text-danger">Delete invoice</h6><form method="post" action="{{ url_for('efd_request_delete',request_id=item.id) }}" onsubmit="return confirm('PERMANENTLY DELETE {{ item.reference }} for {{ item.supplier_name }}, including original and processed invoice files and associated EFD records? This action cannot be undone.');"><input type="hidden" name="csrf_token" value="{{ csrf_token() }}"><button class="btn btn-danger" type="submit">Permanently Delete Invoice</button></form>{% endif %}
 </div></div></div></div></div>{% endblock %}
