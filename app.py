@@ -4699,6 +4699,109 @@ def _general_insurance_invoice_payload(form):
     return data
 
 
+def _reinsurance_invoice_payload(form):
+    """Validate and calculate a Reinsurance claims tax invoice."""
+    data = {
+        "invoice_type": "reinsurance",
+        "insured_name": (form.get("insured_name") or "").strip(),
+        "customer_id": (form.get("customer_id") or "").strip(),
+        "vrn": (form.get("vrn") or "").strip(),
+        "cover_type": (form.get("cover_type") or "").strip(),
+        "description": (form.get("description") or "").strip(),
+        "manager_name": (form.get("manager_name") or "").strip(),
+        "prepared_by": _digital_invoice_preparer_short_name(session.get("actor_name") or ""),
+        "prepared_date": datetime.now().strftime("%d %B %Y"),
+        "captured_date": datetime.now().strftime("%d %B %Y"),
+        "vat_rate": (form.get("vat_rate") or "").strip(),
+    }
+    try:
+        data["net_amount"] = Decimal((form.get("net_amount") or "").replace(",", "").strip())
+    except (InvalidOperation, AttributeError):
+        data["net_amount"] = None
+    required = ("insured_name", "customer_id", "cover_type", "description", "manager_name", "prepared_by")
+    missing = [key for key in required if not data.get(key)]
+    if missing or data["vat_rate"] not in ("0", "18") or data["net_amount"] is None or data["net_amount"] <= 0:
+        raise ValueError("Complete all mandatory Reinsurance fields, select VAT 0% or 18%, and enter a valid net premium amount.")
+    if len(data["description"]) > 300:
+        raise ValueError("Invoice description must not exceed 300 characters so the generated invoice remains compact.")
+    data["vat_amount"] = (data["net_amount"] * Decimal(data["vat_rate"]) / Decimal("100")).quantize(Decimal("0.01"))
+    data["gross_amount"] = (data["net_amount"] + data["vat_amount"]).quantize(Decimal("0.01"))
+    return data
+
+
+def _build_reinsurance_invoice_docx(data):
+    """Populate the attached Britam Reinsurance invoice without redesigning its layout."""
+    from docx import Document
+    from docx.enum.text import WD_ALIGN_PARAGRAPH
+    from docx.shared import Inches, Pt, RGBColor
+    from pathlib import Path
+    template_path = Path(app.root_path) / "templates" / "reinsurance_tax_invoice_template.docx"
+    doc = Document(str(template_path))
+    def money(value):
+        return f"{Decimal(str(value)):,.2f}"
+    # Preserve the Britam letterhead, address, logo, tax identifiers and bank details.
+    for paragraph in doc.paragraphs:
+        label = paragraph.text.strip()
+        if label.startswith("NAME OF INSURED:"):
+            _set_paragraph_text_preserving_first_run(paragraph, "NAME OF INSURED: " + data["insured_name"])
+        elif label.startswith("CUSTIN:"):
+            _set_paragraph_text_preserving_first_run(paragraph, "CUSTIN: " + data["customer_id"])
+        elif label.startswith("VRN:"):
+            _set_paragraph_text_preserving_first_run(paragraph, "VRN: " + (data.get("vrn") or "—"))
+        elif label.startswith("TYPE OF COVER:"):
+            _set_paragraph_text_preserving_first_run(paragraph, "TYPE OF COVER: " + data["cover_type"])
+    if not doc.tables or len(doc.tables[0].rows) < 6:
+        raise ValueError("The Reinsurance Word template does not contain the expected invoice table.")
+    table = doc.tables[0]
+    # Description and Total Premium in the source template's first table row.
+    description_cell = table.rows[0].cells[0]
+    if len(description_cell.paragraphs) > 1:
+        _set_paragraph_text_preserving_first_run(description_cell.paragraphs[1], data["description"])
+    for paragraph in description_cell.paragraphs:
+        if paragraph.text.strip() == "Total Premium":
+            paragraph.alignment = WD_ALIGN_PARAGRAPH.RIGHT
+    total_cell = table.rows[0].cells[-1]
+    total_cell.text = money(data["gross_amount"])
+    for paragraph in total_cell.paragraphs:
+        paragraph.alignment = WD_ALIGN_PARAGRAPH.RIGHT
+    rate = Decimal(str(data["vat_rate"]))
+    for row_index in (1, 2):
+        label_cell = table.rows[row_index].cells[0]
+        for paragraph in label_cell.paragraphs:
+            if "VAT(" in paragraph.text:
+                updated = re.sub(r"VAT\(\s*\d+(?:\.\d+)?%?\s*\)", f"VAT({rate}%)", paragraph.text)
+                _set_paragraph_text_preserving_first_run(paragraph, updated)
+        amount_cell = table.rows[row_index].cells[-1]
+        amount_cell.text = "\n".join((money(data["net_amount"]), money(data["vat_amount"]), money(data["gross_amount"])))
+        for paragraph in amount_cell.paragraphs:
+            paragraph.alignment = WD_ALIGN_PARAGRAPH.RIGHT
+            paragraph.paragraph_format.space_before = Pt(0)
+            paragraph.paragraph_format.space_after = Pt(0)
+            for run in paragraph.runs:
+                run.font.color.rgb = RGBColor(0, 0, 0)
+    # Automatically captured preparer and date; retain the DR Passed by/signature area.
+    prepared_cell = table.rows[3].cells[0]
+    if len(prepared_cell.paragraphs) > 1:
+        _set_paragraph_text_preserving_first_run(prepared_cell.paragraphs[1], data["prepared_by"])
+    date_cell = table.rows[3].cells[1]
+    for paragraph in date_cell.paragraphs:
+        if paragraph.text.strip().startswith("Date"):
+            _set_paragraph_text_preserving_first_run(paragraph, "Date " + data["prepared_date"])
+    manager_cell = table.rows[5].cells[0]
+    for paragraph in manager_cell.paragraphs:
+        if paragraph.text.strip().startswith("Name"):
+            _set_paragraph_text_preserving_first_run(paragraph, "Name : " + data["manager_name"])
+    for section in doc.sections:
+        section.top_margin = Inches(0.35)
+        section.bottom_margin = Inches(0.3)
+        section.left_margin = Inches(0.35)
+        section.right_margin = Inches(0.35)
+    out = BytesIO()
+    doc.save(out)
+    out.seek(0)
+    return out.getvalue()
+
+
 def _set_paragraph_text_preserving_first_run(paragraph, value):
     if paragraph.runs:
         paragraph.runs[0].text = str(value)
@@ -4814,6 +4917,8 @@ def _money(value):
 def _build_digital_invoice_docx(data, invoice_ref=None):
     if data.get("invoice_type") == "general_insurance":
         return _build_general_insurance_invoice_docx(data)
+    if data.get("invoice_type") == "reinsurance":
+        return _build_reinsurance_invoice_docx(data)
     from docx import Document
     from docx.enum.text import WD_COLOR_INDEX
     from pathlib import Path
@@ -5033,18 +5138,32 @@ def efd_request_digital_general_form():
     return render_template("efd_request_digital_general_form.html", actor_name=session.get("actor_name", ""))
 
 
+@app.route("/efd-requests/digital/reinsurance/new", methods=["GET"])
+def efd_request_digital_reinsurance_form():
+    if session.get("role") != "initiator":
+        return redirect(url_for("home"))
+    return render_template("efd_request_digital_reinsurance_form.html", actor_name=session.get("actor_name", ""))
+
+
 @app.route("/efd-requests/digital/preview", methods=["POST"])
 def efd_request_digital_preview():
     if session.get("role") != "initiator": abort(403)
     try:
         invoice_type = (request.form.get("invoice_type") or "medical").strip().lower()
-        data = (_general_insurance_invoice_payload(request.form) if invoice_type == "general_insurance"
-                else _digital_invoice_payload(request.form))
-        data["invoice_type"] = "general_insurance" if invoice_type == "general_insurance" else "medical"
+        if invoice_type == "general_insurance":
+            data = _general_insurance_invoice_payload(request.form)
+        elif invoice_type == "reinsurance":
+            data = _reinsurance_invoice_payload(request.form)
+        else:
+            data = _digital_invoice_payload(request.form)
+            data["invoice_type"] = "medical"
     except ValueError as exc:
         flash(str(exc), "warning")
-        if (request.form.get("invoice_type") or "medical").strip().lower() == "general_insurance":
+        failed_type = (request.form.get("invoice_type") or "medical").strip().lower()
+        if failed_type == "general_insurance":
             return redirect(url_for("efd_request_digital_general_form"))
+        if failed_type == "reinsurance":
+            return redirect(url_for("efd_request_digital_reinsurance_form"))
         return redirect(url_for("efd_request_digital_form"))
     import json, base64
     session["digital_invoice_draft"] = {k: str(v) if isinstance(v, Decimal) else v for k, v in data.items()}
@@ -5059,6 +5178,7 @@ def efd_request_digital_preview_docx():
     if not data: abort(404)
     for key in ("net_amount", "vat_amount", "gross_amount"): data[key] = Decimal(data[key])
     preview_name = ("General_Insurance_Tax_Invoice_Preview.docx" if data.get("invoice_type") == "general_insurance"
+                    else "Reinsurance_Tax_Invoice_Preview.docx" if data.get("invoice_type") == "reinsurance"
                     else "Medical_Digital_Tax_Invoice_Preview.docx")
     return send_file(BytesIO(_build_digital_invoice_docx(data)), as_attachment=True,
                      download_name=preview_name,
@@ -5076,7 +5196,7 @@ def efd_request_digital_submit():
     email = _initiator_email()
     item = EFDInvoiceRequest(reference=_efd_request_ref(), requester_email=email,
         requester_name=session.get("actor_name", email), supplier_name=data["insured_name"],
-        purpose=data.get("description") or data.get("cover_type") or "Digital Tax Invoice", original_filename=("General_Insurance_Tax_Invoice.docx" if data.get("invoice_type") == "general_insurance" else "Medical_Digital_Tax_Invoice.docx"),
+        purpose=data.get("description") or data.get("cover_type") or "Digital Tax Invoice", original_filename=("General_Insurance_Tax_Invoice.docx" if data.get("invoice_type") == "general_insurance" else "Reinsurance_Tax_Invoice.docx" if data.get("invoice_type") == "reinsurance" else "Medical_Digital_Tax_Invoice.docx"),
         original_file_data=generated, status="Draft")
     db.session.add(item); db.session.flush()
     db.session.add(DigitalTaxInvoice(request_id=item.id, invoice_data=json.dumps({k: str(v) if isinstance(v, Decimal) else v for k,v in data.items()}), vat_rate=data["vat_rate"]))
