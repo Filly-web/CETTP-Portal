@@ -5719,10 +5719,23 @@ def efd_request_process(request_id):
             app.logger.exception("Unable to generate processed digital invoice %s", item.reference)
             flash(f"Could not generate the processed digital invoice: {exc}", "danger")
             return redirect(url_for("efd_request_detail", request_id=item.id))
-        # Use the insured/customer name in the download filename for easy identification.
+        # Reinsurance processed files use a concise, descriptive customer/cover filename.
+        if digital_invoice and digital_invoice.invoice_data:
+            try:
+                invoice_details = json.loads(digital_invoice.invoice_data)
+            except (TypeError, ValueError):
+                invoice_details = {}
+        else:
+            invoice_details = {}
         customer_label = re.sub(r"\s+", " ", (item.supplier_name or "Customer").strip())
         customer_label = re.sub(r'[\\/:*?"<>|]+', "", customer_label).strip(" .") or "Customer"
-        fname = f"{customer_label} processed invoice.docx"
+        if invoice_details.get("invoice_type") == "reinsurance":
+            customer_first_name = customer_label.split(" ", 1)[0]
+            cover_label = re.sub(r"\s+", " ", str(invoice_details.get("cover_type") or "Reinsurance Invoice").strip())
+            cover_label = re.sub(r'[\\/:*?"<>|]+', "", cover_label).strip(" .") or "Reinsurance Invoice"
+            fname = f"{customer_first_name} {cover_label} Processed.docx"
+        else:
+            fname = f"{customer_label} processed invoice.docx"
         item.processed_filename = fname
         item.processed_file_data = data
         action_comment = f"Digital invoice processed internally; receipt time {receipt}; verification URL {verification_url}"
