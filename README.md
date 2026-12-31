@@ -197,3 +197,8 @@ See `RELEASE_NOTES_V3_12_61.md` for manual invoice EFD QR generation and process
 - The EFD Tax Compliance workplace provides a Pending Requests Only queue and a Show All Requests action. The pending queue includes Pending, Resubmitted, Under Review, Processing and Correction Requested requests, ordered oldest first.
 - The main Tax Compliance dashboard now includes EFD status counts and a direct link to the pending queue, alongside the existing cancellation/endorsement reporting.
 - Schema additions are limited to nullable source-invoice reference columns on `tax_credit_notes`; see `migrations/V3_12_74_credit_note_invoice_linkage.sql`. No existing shared records are reset, deleted or rewritten.
+
+
+## Management dashboards (V1.1)
+
+The Tax Compliance dashboard includes a read-only management reporting section with a selectable invoice year, monthly invoice counts and gross values, Medical/GI/Manual/Reinsurance comparisons, invoice workflow status statistics, annual invoice summaries, and Investment WHT maturity-year summaries. Invoice reporting uses the EFD request creation date. Investment WHT reporting uses the investment maturity date and the existing outstanding WHT calculation. These reports do not change underlying financial records or require a database migration.

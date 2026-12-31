@@ -1727,10 +1727,93 @@ def dashboard():
     overdue_cases = overdue_query.order_by(Case.created_at.asc()).limit(10).all()
     by_status = db.session.query(Case.workflow_status, func.count(Case.id)).group_by(Case.workflow_status).all()
     by_type = db.session.query(Case.case_type, func.count(Case.id)).group_by(Case.case_type).all()
+
+    # Read-only management reporting. No source records are modified and no schema changes are required.
+    invoice_rows = EFDInvoiceRequest.query.filter(EFDInvoiceRequest.status.notin_(["Deleted", "Draft", "Cancelled"])).all()
+    invoice_years = sorted({x.created_at.year for x in invoice_rows if x.created_at}, reverse=True)
+    current_year = datetime.now(ZoneInfo("Africa/Dar_es_Salaam")).year
+    selected_year_raw = (request.args.get("invoice_year") or str(current_year)).strip()
+    selected_invoice_year = int(selected_year_raw) if selected_year_raw.isdigit() and int(selected_year_raw) in invoice_years else (current_year if current_year in invoice_years else (invoice_years[0] if invoice_years else current_year))
+    selected_invoice_rows = [x for x in invoice_rows if x.created_at and x.created_at.year == selected_invoice_year]
+    digital_map = {x.request_id: x for x in DigitalTaxInvoice.query.filter(DigitalTaxInvoice.request_id.in_([x.id for x in invoice_rows])).all()} if invoice_rows else {}
+    invoice_types = ("Medical", "GI", "Manual", "Reinsurance")
+    type_stats = {name: {"count": 0, "net": Decimal("0.00"), "vat": Decimal("0.00"), "gross": Decimal("0.00")} for name in invoice_types}
+    monthly_stats = {m: {"count": 0, "gross": Decimal("0.00")} for m in range(1, 13)}
+    annual_stats = {}
+    invoice_status_stats = {"Pending": 0, "Approved": 0, "Rejected": 0, "Processed": 0, "In progress": 0}
+    for inv_row in invoice_rows:
+        digital = digital_map.get(inv_row.id)
+        payload = {}
+        if digital:
+            try: payload = json.loads(digital.invoice_data or "{}")
+            except (TypeError, ValueError): payload = {}
+            raw_type = str(payload.get("invoice_type") or "medical").strip().lower()
+            kind = {"general_insurance": "GI", "gi": "GI", "reinsurance": "Reinsurance", "medical": "Medical"}.get(raw_type, "Medical")
+        else:
+            kind = "Manual"
+        if inv_row.created_at and inv_row.created_at.year == selected_invoice_year:
+            status = (inv_row.status or "").strip().lower()
+            if status in ("pending", "resubmitted", "correction requested", "returned for amendment"):
+                invoice_status_stats["Pending"] += 1
+            elif status in ("approved", "approved for processing", "approved for tra processing"):
+                invoice_status_stats["Approved"] += 1
+            elif status == "rejected":
+                invoice_status_stats["Rejected"] += 1
+            elif status in ("completed", "processed"):
+                invoice_status_stats["Processed"] += 1
+            elif status in ("under review", "processing"):
+                invoice_status_stats["In progress"] += 1
+        if inv_row.created_at:
+            year = inv_row.created_at.year
+            annual = annual_stats.setdefault(year, {"count": 0, "gross": Decimal("0.00")})
+            annual["count"] += 1
+        if inv_row in selected_invoice_rows:
+            stat = type_stats[kind]
+            stat["count"] += 1
+            try:
+                net = Decimal(str(payload.get("net_amount") or (inv_row.amount if kind == "Manual" else 0) or 0))
+                vat = Decimal(str(payload.get("vat_amount") or 0))
+                gross = Decimal(str(payload.get("gross_amount") or (net + vat)))
+            except (InvalidOperation, TypeError, ValueError):
+                net = vat = gross = Decimal("0.00")
+            stat["net"] += net; stat["vat"] += vat; stat["gross"] += gross
+            if inv_row.created_at:
+                month_stat = monthly_stats[inv_row.created_at.month]
+                month_stat["count"] += 1; month_stat["gross"] += gross
+            if inv_row.created_at:
+                annual_stats[inv_row.created_at.year]["gross"] += gross
+        elif inv_row.created_at:
+            try:
+                net = Decimal(str(payload.get("net_amount") or (inv_row.amount if kind == "Manual" else 0) or 0))
+                vat = Decimal(str(payload.get("vat_amount") or 0))
+                annual_stats[inv_row.created_at.year]["gross"] += Decimal(str(payload.get("gross_amount") or (net + vat)))
+            except (InvalidOperation, TypeError, ValueError):
+                pass
+    invoice_type_stats = [{"name": name, **values} for name, values in type_stats.items()]
+    monthly_invoice_stats = [{"month": pycalendar.month_abbr[m], "count": monthly_stats[m]["count"], "gross": monthly_stats[m]["gross"]} for m in range(1, 13)]
+    annual_invoice_stats = [{"year": y, **annual_stats[y]} for y in sorted(annual_stats, reverse=True)]
+
+    wht_rows = InvestmentWHT.query.order_by(InvestmentWHT.maturity_date.asc()).all()
+    wht_by_year = {}
+    for investment in wht_rows:
+        year = investment.maturity_date.year
+        summary = wht_by_year.setdefault(year, {"count": 0, "expected": Decimal("0.00"), "actual": Decimal("0.00"), "outstanding": Decimal("0.00"), "matured_outstanding": 0})
+        summary["count"] += 1
+        summary["expected"] += Decimal(investment.expected_wht or 0)
+        summary["actual"] += Decimal(investment.actual_wht or 0)
+        summary["outstanding"] += investment.outstanding_wht
+        if investment.outstanding_wht > 0: summary["matured_outstanding"] += 1
+    wht_year_stats = [{"year": y, **wht_by_year[y]} for y in sorted(wht_by_year, reverse=True)]
+    wht_total_outstanding = sum((x["outstanding"] for x in wht_by_year.values()), Decimal("0.00"))
+
     return render_template("dashboard.html", total=total, open_cases=open_cases, awaiting_tra=awaiting_tra,
                            closed=closed, recent=recent, by_status=by_status, by_type=by_type,
                            efd_status_counts=efd_status_counts, efd_pending_total=efd_pending_total,
-                           overdue_days=overdue_days, overdue_count=overdue_count, overdue_cases=overdue_cases, now_utc=datetime.utcnow())
+                           overdue_days=overdue_days, overdue_count=overdue_count, overdue_cases=overdue_cases, now_utc=datetime.utcnow(),
+                           invoice_years=invoice_years, selected_invoice_year=selected_invoice_year,
+                           invoice_type_stats=invoice_type_stats, monthly_invoice_stats=monthly_invoice_stats,
+                           annual_invoice_stats=annual_invoice_stats, invoice_status_stats=invoice_status_stats,
+                           wht_year_stats=wht_year_stats, wht_total_outstanding=wht_total_outstanding)
 
 @app.route("/initiator")
 def initiator_dashboard():
@@ -6914,7 +6997,7 @@ def tax_vat_control_export():
 
 @app.route("/health")
 def health():
-    return jsonify(status="ok", application="CETTP Tax Compliance & Cancellation Tracking Portal", version="1.0")
+    return jsonify(status="ok", application="CETTP Tax Compliance & Cancellation Tracking Portal", version="1.1")
 
 
 
